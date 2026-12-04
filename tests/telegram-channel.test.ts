@@ -252,6 +252,29 @@ it('keeps announcing the upload while a slow voice note is streaming', async () 
   const announces = request.mock.calls.filter(c=>c[1]==='sendChatAction'&&(c[2] as {action:string}).action==='upload_voice')
   expect(announces.length).toBeGreaterThanOrEqual(2)
 })
+it('keeps the typing status alive while one bubble is still sending', async () => {
+  const { adapter, messages, request } = setup([inbound(1)])
+  await adapter.start(); await expect.poll(()=>messages.length).toBe(1)
+  const original = request.getMockImplementation()!
+  request.mockImplementation(async (token, method, body, signal) => {
+    if (method === 'sendMessage') { await new Promise(resolve => setTimeout(resolve, 4500)); return true }
+    return original(token, method, body, signal)
+  })
+  await messages[0]!.send('slow bubble')
+  const typing = request.mock.calls.filter(c=>c[1]==='sendChatAction'&&(c[2] as {action:string}).action==='typing')
+  expect(typing.length).toBeGreaterThanOrEqual(1)
+}, 10_000)
+it('ignores a failing status heartbeat while the text still arrives', async () => {
+  const { adapter, messages, request, events } = setup([inbound(1)])
+  await adapter.start(); await expect.poll(()=>messages.length).toBe(1)
+  const original = request.getMockImplementation()!
+  request.mockImplementation(async (token, method, body, signal) => {
+    if (method === 'sendChatAction') throw new Error('status failed')
+    return original(token, method, body, signal)
+  })
+  await messages[0]!.send('hello')
+  expect(events.some(([name,fields]) => name==='outbound' && fields?.kind==='text')).toBe(true)
+})
 it('treats a 409 poll conflict as recoverable and reconnects instead of dying', async () => {
   const { adapter, request, events } = setup([])
   let polls = 0

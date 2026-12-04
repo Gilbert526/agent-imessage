@@ -38,6 +38,8 @@ const LINE_PAUSE_BUDGET_MS = 18_000
 const MIN_LINE_PAUSE_MS = 150
 /** Telegram expires a chat action after about five seconds; beat well inside it. */
 const CHAT_ACTION_HEARTBEAT_MS = 4_000
+/** A stalled status update must never own the delivery window. */
+const ANNOUNCE_TIMEOUT_MS = 5_000
 
 /**
  * One chat message per non-empty line, so a reply arrives as a short burst of
@@ -67,6 +69,57 @@ export function planLineGaps(parts: readonly string[]): number[] {
   const scale = LINE_PAUSE_BUDGET_MS / total
   return gaps.map(gap => Math.max(MIN_LINE_PAUSE_MS, Math.round(gap * scale)))
 }
+type ChatActionHolder = { action: string; signal: AbortSignal; onAbort: () => void }
+
+/**
+ * One status line per message object. Senders hold the action they want shown;
+ * the keeper re-sends a chat action every few seconds while anyone is holding
+ * one, and a live upload always wins over typing. It never blocks a send.
+ */
+export class ChatActionKeeper {
+  private readonly holders = new Set<ChatActionHolder>()
+  private timer: ReturnType<typeof setTimeout> | undefined
+  constructor(private readonly send: (action: string, signal: AbortSignal) => Promise<unknown>,
+    private readonly intervalMs = CHAT_ACTION_HEARTBEAT_MS) {}
+  /** Hold `action` until the returned release runs; `immediate` may beat now. */
+  hold(action: string, signal: AbortSignal, immediate = false): () => void {
+    if (signal.aborted) return () => {}
+    const holder: ChatActionHolder = { action, signal, onAbort: () => {} }
+    holder.onAbort = () => this.release(holder)
+    this.holders.add(holder)
+    signal.addEventListener('abort', holder.onAbort, { once: true })
+    if (immediate) this.beat(holder)
+    this.schedule()
+    return () => this.release(holder)
+  }
+  private upload(): ChatActionHolder | undefined {
+    for (const holder of this.holders) if (holder.action.startsWith('upload_')) return holder
+    return undefined
+  }
+  private release(holder: ChatActionHolder): void {
+    if (!this.holders.delete(holder)) return
+    holder.signal.removeEventListener('abort', holder.onAbort)
+    if (this.holders.size === 0 && this.timer !== undefined) {
+      clearTimeout(this.timer)
+      this.timer = undefined
+    }
+  }
+  private schedule(): void {
+    if (this.timer !== undefined || this.holders.size === 0) return
+    this.timer = setTimeout(() => { this.timer = undefined; this.beat(); this.schedule() }, this.intervalMs)
+    this.timer.unref?.()
+  }
+  /** A repeating beat; an upload owns the line while it runs. */
+  private beat(holder?: ChatActionHolder): void {
+    const owner = this.upload()
+    // An immediate typing beat must not steal a live upload's status.
+    if (holder && holder.action === 'typing' && owner) return
+    const chosen = holder ?? owner ?? [...this.holders][0]
+    if (!chosen || chosen.signal.aborted) return
+    try { void this.send(chosen.action, chosen.signal).catch(() => {}) } catch { /* status is best effort */ }
+  }
+}
+
 const approvalCallback = /^dsh:(approve|deny):(a-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/
 
 export interface TelegramCredential { token: string; botId: string; ownerUserId: string }
@@ -133,6 +186,10 @@ export class TelegramAdapter implements ChannelAdapter {
   }
   private message(id: string, text: string, signal: AbortSignal): ChannelMessage {
     const {token,ownerUserId} = this.credential
+    // Every status update for this message object passes one keeper, so typing
+    // can never erase an upload's line (or the reverse).
+    const keeper = new ChatActionKeeper((action, beatSignal) =>
+      this.api.request(token,'sendChatAction',{chat_id:ownerUserId,action},beatSignal))
     // An upload owns the client status line while it runs; the typing heartbeat
     // checks this so neither overwrites the other.
     let mediaPhase = false
@@ -140,23 +197,20 @@ export class TelegramAdapter implements ChannelAdapter {
       mediaPhase = true
       const stop = new AbortController()
       const beatSignal = AbortSignal.any([combined, stop.signal])
+      // The upload holder exists from the first moment, so a concurrent typing
+      // heartbeat can never race the announce.
+      const release = keeper.hold(action, beatSignal)
       const announce = async () => {
         const started = Date.now()
-        await this.api.request(token,'sendChatAction',{chat_id:ownerUserId,action},beatSignal).catch(()=>{})
+        // Announce once and await it, so the status is on screen before the
+        // transfer starts and its cost stays measurable. A stalled announce is
+        // bounded: it must not own the delivery window.
+        await this.api.request(token,'sendChatAction',{chat_id:ownerUserId,action},
+          AbortSignal.any([beatSignal, AbortSignal.timeout(ANNOUNCE_TIMEOUT_MS)])).catch(()=>{})
         return Date.now() - started
       }
-      // Announce once and await it, so the status is on screen before the
-      // transfer starts and its cost is measurable; then keep it alive, because
-      // a chat action expires after about five seconds.
       const announceMs = await announce()
-      const beat = (async () => {
-        while (!beatSignal.aborted) {
-          try { await pause(beatSignal, CHAT_ACTION_HEARTBEAT_MS) } catch { break }
-          if (beatSignal.aborted) break
-          await this.api.request(token,'sendChatAction',{chat_id:ownerUserId,action},beatSignal).catch(()=>{})
-        }
-      })()
-      try { return await work(announceMs) } finally { mediaPhase = false; stop.abort(); await beat }
+      try { return await work(announceMs) } finally { mediaPhase = false; stop.abort(); release() }
     }
     // One text delivery shared by the final reply and mid-turn segments.
     const sendText = async (value: string) => {
@@ -166,19 +220,24 @@ export class TelegramAdapter implements ChannelAdapter {
         // Whole-burst deadline: the chat-action round trips count too, so the
         // delivery stays inside the 30s bound even on a slow proxy.
         const deadline = Date.now() + LINE_PAUSE_BUDGET_MS
-        for (const [index, part] of parts.entries()) {
-          await this.api.request(token,'sendMessage',{chat_id:ownerUserId,text:part},signal)
-          const gap = gaps[index]
-          if (gap === undefined) break
-          // A delivered message clears the client's typing state, so re-arm it
-          // and wait for it to land before the pause starts. Fire-and-forget put
-          // the request in flight past the next bubble, so the indicator only
-          // showed up after the last line. An upload owns the status line, so
-          // do not steal it back while one is running.
-          if (!mediaPhase) await this.api.request(token,'sendChatAction',{chat_id:ownerUserId,action:'typing'},signal).catch(()=>{})
-          const wait = Math.min(gap, Math.max(0, deadline - Date.now()))
-          if (wait > 0) await pause(signal, wait)
-        }
+        // A single slow sendMessage still reads as "typing": the keeper spends a
+        // beat only once the transfer outlives its first four-second interval.
+        const release = keeper.hold('typing', signal)
+        try {
+          for (const [index, part] of parts.entries()) {
+            await this.api.request(token,'sendMessage',{chat_id:ownerUserId,text:part},signal)
+            const gap = gaps[index]
+            if (gap === undefined) break
+            // A delivered message clears the client's typing state, so re-arm it
+            // and wait for it to land before the pause starts. Fire-and-forget put
+            // the request in flight past the next bubble, so the indicator only
+            // showed up after the last line. An upload owns the status line, so
+            // do not steal it back while one is running.
+            if (!mediaPhase) await this.api.request(token,'sendChatAction',{chat_id:ownerUserId,action:'typing'},signal).catch(()=>{})
+            const wait = Math.min(gap, Math.max(0, deadline - Date.now()))
+            if (wait > 0) await pause(signal, wait)
+          }
+        } finally { release() }
       }, { parts: parts.length })
     }
     return {id,text,nativeVoice:true,supportsNativeVoice:supportsTelegramVoice,
@@ -233,15 +292,10 @@ export class TelegramAdapter implements ChannelAdapter {
         }, timing)
       },
       responding: async callback => {
-        const typing = new AbortController(), combined = AbortSignal.any([signal,typing.signal])
-        const work = (async()=>{
-          while (!combined.aborted) {
-            // An upload owns the status line while it runs; typing resumes after.
-            if (!mediaPhase) await this.api.request(token,'sendChatAction',{chat_id:ownerUserId,action:'typing'},combined).catch(()=>{})
-            await pause(combined,CHAT_ACTION_HEARTBEAT_MS)
-          }
-        })().catch(()=>{})
-        try { return await callback() } finally { typing.abort(); await work }
+        // The keeper owns the status line: a live upload beats typing, and the
+        // heartbeat stops as soon as the turn stops.
+        const release = keeper.hold('typing', signal, true)
+        try { return await callback() } finally { release() }
       },
     }
   }
