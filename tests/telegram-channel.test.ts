@@ -29,7 +29,7 @@ function setup(batch: unknown[], receive?: (m: ChannelMessage)=>Promise<void>) {
   return {api,adapter,store,messages,request,events}
 }
 it('accepts only owner private text, ignores edited updates, rejects attachment captions and persists offsets',async()=>{
-  const {adapter,store,messages,request} = setup([
+  const {adapter,store,messages,request,events} = setup([
     inbound(1,{from:{id:999,is_bot:false}}),inbound(2,{chat:{id:456,type:'group'}}),
     inbound(3,{from:{id:456,is_bot:true}}),inbound(4,{chat:{id:999,type:'private'}}),
     {update_id:5,edited_message:inbound(5).message},
@@ -41,6 +41,7 @@ it('accepts only owner private text, ignores edited updates, rejects attachment 
   expect(request.mock.calls.filter(c=>c[1]==='sendMessage')).toHaveLength(1)
   await messages[0]!.send('hello')
   expect(request).toHaveBeenLastCalledWith(credential.token,'sendMessage',{chat_id:'456',text:'hello'},expect.any(AbortSignal))
+  expect(events.some(([name,fields])=>name==='outbound'&&fields?.kind==='text'&&fields?.parts===1)).toBe(true)
   const scheduled = await adapter.scheduledMessage('schedule:test','job')
   expect(scheduled.id).toBe('schedule:test')
   await adapter.stop()

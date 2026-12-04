@@ -25,7 +25,8 @@ it('writes newline-delimited entries and refuses credential-shaped fields', asyn
   expect(written).toHaveLength(2)
   expect(written[0]).toMatchObject({ event: 'connected', idleMs: 1234, attempt: 0 })
   expect(typeof written[0]!.ts).toBe('string')
-  expect(written[1]).toEqual({ ts: expect.any(String), event: 'retry', code: 409 })
+  expect(written[0]!.pid).toBe(process.pid)
+  expect(written[1]).toMatchObject({ event: 'retry', code: 409 })
   expect(JSON.stringify(written)).not.toContain('private-token')
 })
 

@@ -24,7 +24,7 @@ import {registerQQPresented} from './qqbot-presented.js'
 import {QQCommands} from './qqbot-commands.js'
 import type {AgentGroup} from '../shared/agents.js'
 import { sanitizeDetail, describeDetail, withDeadline, type ChannelLog } from '../shared/log.js'
-import { createDiagnosticsLog } from '../shared/file-log.js'
+import { createDiagnosticsLog, type LogFields } from '../shared/file-log.js'
 import { ensureVoiceInbox } from './voice-inbox.js'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -159,7 +159,25 @@ export async function apply(ctx: Context, config: Config | { bindings: Volatile<
       const store = { state, save: async () => { ensureActive(); await adapterTable.put(key, { seen: [...state.seen], legacySeen: [...legacySeen], ...(state.channelCursor === undefined ? {} : { channelCursor: state.channelCursor }), ...(state.weixinContext === undefined ? {} : { weixinContext: state.weixinContext }) }) } }
       let recovery: Promise<void> | undefined
       const recover = () => recovery ??= bridge.recover(id => adapter!.scheduledMessage!(id, '')).catch(error => { recovery = undefined; throw new BindingActivationError('activation-failed', 'Channel recovery incomplete', { cause: error }) })
-      const receive = async (message: Parameters<ChannelBridge['receive']>[0]) => { ensureActive(); if (wasLegacyMessage(legacySeen, message.id)) return; await recover(); ensureActive(); await bridge.receive(message) }
+      // Message-level entries carry the binding (one binding owns one session)
+      // and the channel, so a timeline can be read without provider content.
+      const bindingLog = (name: string, fields?: LogFields) =>
+        diagnostics.event(name, { channel: binding.channel.kind, binding: binding.id, ...fields })
+      const receive = async (message: Parameters<ChannelBridge['receive']>[0]) => {
+        ensureActive()
+        if (wasLegacyMessage(legacySeen, message.id)) return
+        await recover()
+        ensureActive()
+        const started = Date.now(), id = String(message.id).split(':').pop()!.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 48)
+        try {
+          await bridge.receive(message)
+        } catch (error) {
+          bindingLog('inbound-failed', { id, elapsedMs: Date.now() - started, error: sanitizeDetail(error) })
+          throw error
+        }
+        const session = table.get(key)?.sessionId?.replace(/^session-/, '').slice(0, 8)
+        bindingLog('inbound', { id, elapsedMs: Date.now() - started, ...(session === undefined ? {} : { session }) })
+      }
       const onState = (state: RuntimeView) => {
         if(state.phase!=='listening')recovery=undefined
         bridge.setConnected(!signal.aborted && state.phase === 'listening')

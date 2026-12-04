@@ -66,7 +66,7 @@ export function createDiagnosticsLog(file: string, options: { maxBytes?: number;
           rmSync(`${file}.1`, { force: true })
           renameSync(file, `${file}.1`)
         }
-        appendFileSync(file, `${JSON.stringify({ ts: localTimestamp(now()), event: name, ...safeFields(fields) })}\n`)
+        appendFileSync(file, `${JSON.stringify({ ts: localTimestamp(now()), pid: process.pid, event: name, ...safeFields(fields) })}\n`)
       } catch {
         // Diagnostics are best effort; a full disk must not take the channel down.
       }
