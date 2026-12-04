@@ -179,6 +179,8 @@ it('routes image, file and native voice sends for inbound and proactive owner me
   expect(photo).toHaveBeenCalledTimes(2);expect(file).toHaveBeenCalledTimes(2);expect(voice).toHaveBeenCalledTimes(2)
   // The upload itself has no progress UI, so the voice send announces itself first.
   expect(request.mock.calls.filter(c=>c[1]==='sendChatAction'&&(c[2] as {action:string}).action==='upload_voice')).toHaveLength(2)
+  expect(request.mock.calls.filter(c=>c[1]==='sendChatAction'&&(c[2] as {action:string}).action==='upload_photo')).toHaveLength(2)
+  expect(request.mock.calls.filter(c=>c[1]==='sendChatAction'&&(c[2] as {action:string}).action==='upload_document')).toHaveLength(2)
   // Both halves of a voice delivery are timed separately, so a slow announce
   // is distinguishable from a slow upload.
   const voiceEntries = events.filter(([name,fields])=>name==='outbound'&&fields?.kind==='voice')

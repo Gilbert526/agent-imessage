@@ -131,6 +131,18 @@ export class TelegramAdapter implements ChannelAdapter {
   }
   private message(id: string, text: string, signal: AbortSignal): ChannelMessage {
     const {token,ownerUserId} = this.credential
+    // An upload owns the client status line while it runs; the typing heartbeat
+    // checks this so neither overwrites the other.
+    let mediaPhase = false
+    const withMediaPhase = async <T>(action: string, combined: AbortSignal, work: () => Promise<T>): Promise<T> => {
+      mediaPhase = true
+      try {
+        // The upload has no visible progress; announce it first and let the
+        // action land before the payload appears.
+        await this.api.request(token,'sendChatAction',{chat_id:ownerUserId,action},combined).catch(()=>{})
+        return await work()
+      } finally { mediaPhase = false }
+    }
     // One text delivery shared by the final reply and mid-turn segments.
     const sendText = async (value: string) => {
       const parts = splitTelegramLines(value)
@@ -182,31 +194,35 @@ export class TelegramAdapter implements ChannelAdapter {
           }, AbortSignal.any([signal, AbortSignal.timeout(3000)]))
         }
       }),
-      sendImage: (media, cancellation) => this.deliver('image',
-        () => this.api.photo(token,ownerUserId,media,cancellation ? AbortSignal.any([signal,cancellation]) : signal)),
-      sendFile: (media, cancellation) => this.deliver('file',
-        () => this.api.file(token,ownerUserId,media,cancellation ? AbortSignal.any([signal,cancellation]) : signal)),
+      sendImage: (media, cancellation) => this.deliver('image', () => {
+        const combined = cancellation ? AbortSignal.any([signal,cancellation]) : signal
+        return withMediaPhase('upload_photo', combined, () => this.api.photo(token,ownerUserId,media,combined))
+      }),
+      sendFile: (media, cancellation) => this.deliver('file', () => {
+        const combined = cancellation ? AbortSignal.any([signal,cancellation]) : signal
+        return withMediaPhase('upload_document', combined, () => this.api.file(token,ownerUserId,media,combined))
+      }),
       sendVoice: (media, cancellation) => {
         // The announce round trip and the upload share one delivery window, and
         // a stalled proxy can hide which half ate it. Record both halves.
         const timing: LogFields = {}
-        return this.deliver('voice', async () => {
+        return this.deliver('voice', () => {
           const combined = cancellation ? AbortSignal.any([signal,cancellation]) : signal
-          // The upload has no visible progress; announce it first and let the
-          // action land before the note appears, so the owner sees it in time.
           const announced = Date.now()
-          await this.api.request(token,'sendChatAction',{chat_id:ownerUserId,action:'upload_voice'},combined).catch(()=>{})
-          timing.actionMs = Date.now() - announced
-          const started = Date.now()
-          try { return await this.api.voice(token,ownerUserId,media,combined) }
-          finally { timing.uploadMs = Date.now() - started }
+          return withMediaPhase('upload_voice', combined, async () => {
+            timing.actionMs = Date.now() - announced
+            const started = Date.now()
+            try { return await this.api.voice(token,ownerUserId,media,combined) }
+            finally { timing.uploadMs = Date.now() - started }
+          })
         }, timing)
       },
       responding: async callback => {
         const typing = new AbortController(), combined = AbortSignal.any([signal,typing.signal])
         const work = (async()=>{
           while (!combined.aborted) {
-            await this.api.request(token,'sendChatAction',{chat_id:ownerUserId,action:'typing'},combined).catch(()=>{})
+            // An upload owns the status line while it runs; typing resumes after.
+            if (!mediaPhase) await this.api.request(token,'sendChatAction',{chat_id:ownerUserId,action:'typing'},combined).catch(()=>{})
             await pause(combined,4000)
           }
         })().catch(()=>{})
