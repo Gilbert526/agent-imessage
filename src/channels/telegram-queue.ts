@@ -1,6 +1,6 @@
 /** The status line the queue is allowed to keep alive between items. */
 export interface QueueStatus {
-  pulse(action: string, signal: AbortSignal): void
+  pulse(action: string, signal: AbortSignal): Promise<unknown>
   hold(action: string, signal: AbortSignal): () => void
 }
 
@@ -63,9 +63,10 @@ export class OutboundQueue {
           if (item.signal.aborted) throw item.signal.reason ?? new Error('Delivery cancelled')
           const wait = this.waitBefore(item)
           if (wait > 0) {
-            // A delivered message clears the client's status, so re-arm it
-            // before the pause instead of after the next bubble.
-            this.status.pulse('typing', item.signal)
+            // A delivered message clears the client's status, so re-arm it and
+            // wait for it to land before the pause: a status request still in
+            // flight must never outlive the last bubble.
+            await this.status.pulse('typing', item.signal)
             await this.options.pause(item.signal, wait)
           }
           if (item.signal.aborted) throw item.signal.reason ?? new Error('Delivery cancelled')

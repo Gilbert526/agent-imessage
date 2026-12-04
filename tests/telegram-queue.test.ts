@@ -3,24 +3,25 @@ import { OutboundQueue, type QueueItem } from '../src/channels/telegram-queue.js
 
 function harness() {
   const order: string[] = []
+  const calls: string[] = []
   const pulses: string[] = []
   const holds: string[] = []
   const waits: number[] = []
   const queue = new OutboundQueue({
-    pulse: action => { pulses.push(action) },
+    pulse: async action => { pulses.push(action); calls.push(`pulse:${action}`) },
     hold: action => { holds.push(action); return () => {} },
   }, {
-    pause: async (_signal, ms) => { waits.push(ms) },
+    pause: async (_signal, ms) => { waits.push(ms); calls.push('pause') },
   })
   const item = (id: string, extra: Partial<QueueItem> = {}): QueueItem => ({
     id,
     lane: 'normal',
     gapBefore: 0,
     signal: new AbortController().signal,
-    run: async () => { order.push(id) },
+    run: async () => { order.push(id); calls.push(`run:${id}`) },
     ...extra,
   })
-  return { queue, order, pulses, holds, waits, item }
+  return { queue, order, calls, pulses, holds, waits, item }
 }
 
 it('sends items in order and settles each one', async () => {
@@ -47,6 +48,13 @@ it('paces items with the idle beat and clamps it to the batch deadline', async (
   expect(h.waits).toEqual([800])
   expect(h.pulses).toEqual(['typing'])
   expect(h.order).toEqual(['first', 'second', 'third'])
+})
+it('lands the idle beat before the next bubble starts', async () => {
+  const h = harness()
+  h.queue.enqueue(h.item('a'))
+  h.queue.enqueue(h.item('b', { gapBefore: 200 }))
+  await h.queue.drain()
+  expect(h.calls).toEqual(['run:a', 'pulse:typing', 'pause', 'run:b'])
 })
 
 it('keeps the queue moving after one item fails', async () => {

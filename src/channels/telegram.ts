@@ -102,16 +102,16 @@ export class ChatActionKeeper {
     holder.onAbort = () => this.release(holder)
     this.holders.add(holder)
     signal.addEventListener('abort', holder.onAbort, { once: true })
-    if (immediate) this.pulse(holder.action, holder.signal)
+    if (immediate) void this.pulse(holder.action, holder.signal)
     this.schedule()
     return () => this.release(holder)
   }
   /** One shot status beat; it never joins the repeating line. */
-  pulse(action: string, signal: AbortSignal): void {
-    if (signal.aborted) return
+  pulse(action: string, signal: AbortSignal): Promise<void> {
+    if (signal.aborted) return Promise.resolve()
     // An immediate typing beat must not steal a live upload's status.
-    if (action === 'typing' && this.upload()) return
-    try { void this.send(action, signal).catch(() => {}) } catch { /* status is best effort */ }
+    if (action === 'typing' && this.upload()) return Promise.resolve()
+    try { return this.send(action, signal).then(() => {}, () => {}) } catch { return Promise.resolve() }
   }
   private upload(): ChatActionHolder | undefined {
     for (const holder of this.holders) if (holder.action.startsWith('upload_')) return holder
@@ -133,7 +133,7 @@ export class ChatActionKeeper {
   /** A repeating beat; an upload owns the line while it runs. */
   private beat(): void {
     const chosen = this.upload() ?? [...this.holders][0]
-    if (chosen) this.pulse(chosen.action, chosen.signal)
+    if (chosen) void this.pulse(chosen.action, chosen.signal)
   }
 }
 
