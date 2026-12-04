@@ -19,6 +19,11 @@ export function splitTelegramText(text: string, limit = 4096): string[] {
   return result
 }
 
+/** Telegram HTML parse mode only needs these three entities escaped. */
+function escapeTelegramHtml(text: string): string {
+  return text.replace(/[&<>]/g, char => char === '&' ? '&amp;' : char === '<' ? '&lt;' : '&gt;')
+}
+
 /** Upper bound on humanized line splitting; a longer wall of lines stays one reply. */
 export const MAX_LINE_PARTS = 12
 /**
@@ -41,6 +46,14 @@ const MIN_LINE_PAUSE_MS = 150
 const CHAT_ACTION_HEARTBEAT_MS = 4_000
 /** A stalled status update must never own the delivery window. */
 const ANNOUNCE_TIMEOUT_MS = 5_000
+/** One bubble's own bound; the idle beat between bubbles is never counted. */
+const TEXT_SEND_TIMEOUT_MS = 15_000
+/** One retry recovers a single slow bubble without risking a duplicate storm. */
+const TEXT_SEND_ATTEMPTS = 2
+/** Only a bubble this slow earns an entry beyond the batch summary. */
+const SLOW_BUBBLE_MS = 5_000
+/** Appended to a bubble that only went out on a retry. */
+const RETRY_MARK = '本条消息重试发出'
 
 /**
  * One chat message per non-empty line, so a reply arrives as a short burst of
@@ -187,14 +200,17 @@ export class TelegramAdapter implements ChannelAdapter {
     return this.message(id,text,signal)
   }
   /** Run one outbound delivery and record its kind, duration and outcome. */
-  private async deliver<Result>(kind: string, work: () => Promise<Result>, fields: LogFields = {}): Promise<Result> {
+  private async deliver<Result>(kind: string, work: () => Promise<Result>, fields: LogFields | (() => LogFields) = {}): Promise<Result> {
     const started = Date.now()
+    // A function reads the batch summary after the work settles; an object is a
+    // live reference the caller keeps updating.
+    const current = () => typeof fields === 'function' ? fields() : fields
     try {
       const result = await work()
-      this.log('outbound', { kind, elapsedMs: Date.now() - started, ...fields })
+      this.log('outbound', { kind, elapsedMs: Date.now() - started, ...current() })
       return result
     } catch (error) {
-      this.log('outbound-failed', { kind, elapsedMs: Date.now() - started, error: sanitizeDetail(error), ...fields })
+      this.log('outbound-failed', { kind, elapsedMs: Date.now() - started, error: sanitizeDetail(error), ...current() })
       throw error
     }
   }
@@ -221,11 +237,14 @@ export class TelegramAdapter implements ChannelAdapter {
       const parts = splitTelegramLines(value)
       if (parts.length === 0) return
       const gaps = planLineGaps(parts)
-      // Whole-burst deadline: the queue clamps each idle beat to what is left, so
-      // a slow proxy cannot stretch the burst past the receipt's 30s bound.
+      // Idle beats are clamped to what is left of the batch budget; one slow
+      // bubble no longer eats the whole receipt's window.
       const deadline = Date.now() + LINE_PAUSE_BUDGET_MS
       const batch = new AbortController()
       const combined = AbortSignal.any([signal, batch.signal])
+      // Batch diagnostics stay one entry per delivery; only an outlier gets its
+      // own line, so a wall of bubbles cannot flood the log.
+      const stats = { maxMs: 0, retries: 0 }
       return this.deliver('text', async () => {
         const jobs = parts.map((part, index) => this.outbound.enqueue({
           id: `${id}:text:${index}`,
@@ -233,7 +252,31 @@ export class TelegramAdapter implements ChannelAdapter {
           gapBefore: index === 0 ? 0 : (gaps[index - 1] ?? 0),
           deadline,
           signal: combined,
-          run: async () => { await this.api.request(token,'sendMessage',{chat_id:ownerUserId,text:part},combined) },
+          run: async () => {
+            const started = Date.now()
+            let attempts = 0
+            try {
+              for (;;) {
+                attempts += 1
+                // The bound covers this send only; the idle beat before it lives
+                // in the queue and never counts against it.
+                const attemptSignal = AbortSignal.any([combined, AbortSignal.timeout(TEXT_SEND_TIMEOUT_MS)])
+                try {
+                  await this.api.request(token, 'sendMessage', attempts > 1
+                    ? { chat_id: ownerUserId, text: `${escapeTelegramHtml(part)}\n\n<i>${RETRY_MARK}</i>`, parse_mode: 'HTML' }
+                    : { chat_id: ownerUserId, text: part }, attemptSignal)
+                  stats.retries += attempts - 1
+                  return
+                } catch (error) {
+                  if (attempts >= TEXT_SEND_ATTEMPTS || combined.aborted) throw error
+                }
+              }
+            } finally {
+              const elapsed = Date.now() - started
+              stats.maxMs = Math.max(stats.maxMs, elapsed)
+              if (elapsed >= SLOW_BUBBLE_MS) this.log('slow-bubble', { index, ms: elapsed, attempt: attempts })
+            }
+          },
         }))
         // One failed bubble stops the rest of its batch; bubbles already sent
         // stay sent, exactly like the old in-order loop.
@@ -241,7 +284,7 @@ export class TelegramAdapter implements ChannelAdapter {
         for (const result of await Promise.allSettled(tracked)) {
           if (result.status === 'rejected') throw result.reason
         }
-      }, { parts: parts.length })
+      }, () => ({ parts: parts.length, maxMs: stats.maxMs, retries: stats.retries }))
     }
     return {id,text,nativeVoice:true,supportsNativeVoice:supportsTelegramVoice,
       send: value => sendText(value),

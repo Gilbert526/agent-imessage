@@ -42,6 +42,8 @@ export interface BindingStore {
 
 /** Keep every unsettled receipt and the most recent settled ones; older ids are provider-deduped. */
 const SENT_KEEP = 512
+/** A whole text batch may outlive one slow bubble; each bubble has its own bound. */
+const TEXT_DELIVERY_WINDOW_MS = 90_000
 function prune(receipts: Receipt[]): Receipt[] {
   const sent = receipts.filter(receipt => receipt.delivery === 'sent')
   if (sent.length <= SENT_KEEP) return receipts
@@ -312,7 +314,7 @@ export class ChannelBridge {
       const text = receipt.result.text || `DSH 已结束：${receipt.result.reason}`
       const call = receipt.result.reason === 'command' && message.sendPriority
         ? message.sendPriority(text) : message.send(text)
-      try { await bounded(call, 30000, this.bindingStop.signal) }
+      try { await bounded(call, TEXT_DELIVERY_WINDOW_MS, this.bindingStop.signal) }
       catch (error) { this.log('delivery-uncertain', error); delivery = 'uncertain' }
       // A crash or failed commit here leaves 'sending'; recovery quarantines it.
       await this.serial(() => this.replace({ ...receipt, delivery }))

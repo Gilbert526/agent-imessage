@@ -360,3 +360,45 @@ it('keeps the underlying transport code on an ambiguous network failure', async 
   expect(failure).toMatchObject({ code: 0, transportCode: 'UND_ERR_SOCKET' })
   expect(sanitizeDetail(failure)).toBe('TelegramError[0](UND_ERR_SOCKET)')
 })
+it('retries one failed bubble once and marks it as a retry', async () => {
+  const { adapter, messages, request } = setup([inbound(1)])
+  await adapter.start(); await expect.poll(()=>messages.length).toBe(1)
+  const original = request.getMockImplementation()!
+  let sends = 0
+  request.mockImplementation(async (token, method, body, signal) => {
+    if (method === 'sendMessage') { sends += 1; if (sends === 1) throw new Error('network blip') }
+    return original(token, method, body, signal)
+  })
+  await messages[0]!.send('one bubble')
+  const sendCalls = request.mock.calls.filter(c=>c[1]==='sendMessage')
+  expect(sendCalls).toHaveLength(2)
+  expect((sendCalls[1]![2] as {text:string}).text).toBe('one bubble\n\n<i>本条消息重试发出</i>')
+  expect((sendCalls[1]![2] as {parse_mode?:string}).parse_mode).toBe('HTML')
+})
+it('reports one summary per batch and no entry per bubble', async () => {
+  const { adapter, messages, events } = setup([inbound(1)])
+  await adapter.start(); await expect.poll(()=>messages.length).toBe(1)
+  await messages[0]!.send('第一行\n第二行\n第三行')
+  const outbound = events.filter(([name])=>name==='outbound')
+  expect(outbound).toHaveLength(1)
+  expect(outbound[0]![1]).toMatchObject({ kind: 'text', parts: 3, retries: 0 })
+  expect(typeof outbound[0]![1]?.maxMs).toBe('number')
+  expect(events.some(([name])=>name==='slow-bubble')).toBe(false)
+})
+it('records one slow-bubble entry when a single bubble outlives five seconds', async () => {
+  const { adapter, messages, request, events } = setup([inbound(1)])
+  await adapter.start(); await expect.poll(()=>messages.length).toBe(1)
+  const original = request.getMockImplementation()!
+  let sends = 0
+  request.mockImplementation(async (token, method, body, signal) => {
+    if (method === 'sendMessage') {
+      sends += 1
+      if (sends === 1) await new Promise(resolve => setTimeout(resolve, 5500))
+    }
+    return original(token, method, body, signal)
+  })
+  await messages[0]!.send('slow one\nfast two')
+  const slow = events.filter(([name])=>name==='slow-bubble')
+  expect(slow).toHaveLength(1)
+  expect(slow[0]![1]).toMatchObject({ index: 0, attempt: 1 })
+}, 20_000)
