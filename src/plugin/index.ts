@@ -54,7 +54,10 @@ export const channelDomain = defineDomain({
 export async function apply(ctx: Context, config: Config | { bindings: Volatile<Binding[]>; agents?:Volatile<AgentGroup[]> } = {}): Promise<void> {
   const log = ctx.logger('dsh-channels')
   // Diagnostics live outside the workspace so OneDrive and the repo stay clean.
-  const diagnostics = createDiagnosticsLog(join(homedir(), '.dsh', 'logs', 'dsh-channels.log'))
+  // Test runs exercise apply() in-process, so they get their own file instead of
+  // mixing fake bindings into the real transport timeline.
+  const diagnostics = createDiagnosticsLog(join(homedir(), '.dsh', 'logs',
+    process.env.VITEST ? 'dsh-channels.test.log' : 'dsh-channels.log'))
   // Provider errors can embed content or credentials, so only the identity and
   // safe system codes reach the process log; the file sink applies its own
   // allowlist on top of describeDetail.
@@ -175,7 +178,7 @@ export async function apply(ctx: Context, config: Config | { bindings: Volatile<
           bindingLog('inbound-failed', { id, elapsedMs: Date.now() - started, error: sanitizeDetail(error) })
           throw error
         }
-        const session = table.get(key)?.sessionId?.replace(/^session-/, '').slice(0, 8)
+        const session = table.get(key)?.sessionId?.replace(/^[a-z]+-/, '').slice(0, 8)
         bindingLog('inbound', { id, elapsedMs: Date.now() - started, ...(session === undefined ? {} : { session }) })
       }
       const onState = (state: RuntimeView) => {
@@ -198,7 +201,7 @@ export async function apply(ctx: Context, config: Config | { bindings: Volatile<
       } else if (c.kind === 'telegram') {
         const { TelegramAdapter } = await wait(import('../channels/telegram.js'))
         ensureActive()
-        adapter = new TelegramAdapter({ ...c, token: secret.value }, store, receive, onState, undefined, diagnostics.event)
+        adapter = new TelegramAdapter({ ...c, token: secret.value }, store, receive, onState, undefined, bindingLog)
       } else if(c.kind==='qqbot') {
         const {QQBotAdapter}=await wait(import('../channels/qqbot.js'))
         ensureActive()
