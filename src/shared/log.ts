@@ -28,6 +28,12 @@ export function describeDetail(detail: unknown): LogFields {
   return {}
 }
 
+/** Stable network error codes (Node/undici) that are safe to persist. */
+export const TRANSPORT_CODE = /^(?:E[A-Z0-9_]{1,63}|UND_ERR_[A-Z_]{1,40})$/
+export function isTransportCode(value: unknown): value is string {
+  return typeof value === 'string' && TRANSPORT_CODE.test(value)
+}
+
 /** Keep diagnostic identity, never arbitrary provider messages or objects. */
 export function sanitizeDetail(detail: unknown): string {
   if (!(detail instanceof Error)) return `Non-Error failure (${typeof detail})`
@@ -35,8 +41,13 @@ export function sanitizeDetail(detail: unknown): string {
   const name = /^(?:Error|[A-Za-z][A-Za-z0-9]{0,63}(?:Error|Exception))$/.test(identity) ? identity : 'Error'
   const code = (detail as Error & { code?: unknown }).code
   const safeCode = typeof code === 'number' && Number.isSafeInteger(code) ? String(code)
-    : typeof code === 'string' && /^E[A-Z0-9_]{1,63}$/.test(code) ? code : undefined
-  return `${name}${safeCode===undefined?'':`[${safeCode}]`}`
+    : isTransportCode(code) ? code : undefined
+  // A transport failure keeps its stable network code, so a bare code 0 never
+  // hides whether the socket died, timed out or was refused.
+  const transport = (detail as Error & { transportCode?: unknown }).transportCode
+  const safeTransport = isTransportCode(transport) ? transport : undefined
+  const bracketed = safeCode === undefined ? '' : `[${safeCode}]`
+  return `${name}${bracketed}${safeTransport === undefined ? '' : `(${safeTransport})`}`
 }
 
 /** Reject when `work` does not settle inside `ms`, without cancelling it. */

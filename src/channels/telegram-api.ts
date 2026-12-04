@@ -1,6 +1,7 @@
 import type { OutboundMediaPayload } from '../media.js'
 import { record } from './weixin-api.js'
 import { oggOpusDuration } from './ogg-opus.js'
+import { isTransportCode } from '../shared/log.js'
 
 /** sendVoice accepts Ogg Opus, MP3 and M4A, not arbitrary audio (e.g. WAV). */
 export function supportsTelegramVoice(media: OutboundMediaPayload): boolean {
@@ -27,7 +28,15 @@ export function supportsTelegramVoice(media: OutboundMediaPayload): boolean {
 }
 
 export class TelegramError extends Error {
-  constructor(readonly code: number, readonly retryAfter = 0) { super('Telegram request failed') }
+  constructor(readonly code: number, readonly retryAfter = 0, readonly transportCode?: string) { super('Telegram request failed') }
+}
+/** The stable network code behind a fetch failure; provider text is never kept. */
+function transportCodeOf(error: unknown): string | undefined {
+  for (const candidate of [error, (error as { cause?: unknown } | null)?.cause]) {
+    const code = (candidate as { code?: unknown } | null)?.code
+    if (isTransportCode(code)) return code
+  }
+  return undefined
 }
 /** Fixed origin, bounded responses and sanitized errors: token URLs never escape. */
 export class TelegramApi {
@@ -61,7 +70,7 @@ export class TelegramApi {
     } catch (error) {
       if (signal.aborted) throw signal.reason
       if (error instanceof TelegramError) throw error
-      throw new TelegramError(0)
+      throw new TelegramError(0, 0, transportCodeOf(error))
     }
   }
   async photo(token: string, chat: string, media: OutboundMediaPayload, signal: AbortSignal) {

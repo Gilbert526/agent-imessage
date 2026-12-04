@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { TelegramApi, TelegramError, supportsTelegramVoice } from '../src/channels/telegram-api.js'
 import { TelegramAdapter, planLineGaps, splitTelegramLines, splitTelegramText, MAX_LINE_PARTS } from '../src/channels/telegram.js'
+import { sanitizeDetail } from '../src/shared/log.js'
 import type { ChannelMessage } from '../src/channels/types.js'
 import type { RouteState } from '../src/channels/state.js'
 import { opusFixture } from './voice-fixture.js'
@@ -347,4 +348,15 @@ it('uses JSON and multipart with a fixed origin, sanitized errors and retry-afte
   await expect(api.request(credential.token,'getUpdates',{},signal)).rejects.toMatchObject({code:429,retryAfter:3000,message:'Telegram request failed'})
   fetcher.mockRejectedValue(new Error(credential.token))
   await expect(api.request(credential.token,'getMe',{},signal)).rejects.toThrow('Telegram request failed')
+})
+it('keeps the underlying transport code on an ambiguous network failure', async () => {
+  const fetcher = vi.fn(async () => {
+    const failure = new TypeError('fetch failed')
+    Object.assign(failure, { cause: { code: 'UND_ERR_SOCKET' } })
+    throw failure
+  })
+  const api = new TelegramApi(fetcher as typeof fetch)
+  const failure = await api.request(credential.token, 'getMe', {}, new AbortController().signal).catch(error => error)
+  expect(failure).toMatchObject({ code: 0, transportCode: 'UND_ERR_SOCKET' })
+  expect(sanitizeDetail(failure)).toBe('TelegramError[0](UND_ERR_SOCKET)')
 })

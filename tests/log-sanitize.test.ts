@@ -23,6 +23,13 @@ it('keeps only the error identity and a bounded system code', () => {
   expect(sanitizeDetail(Object.assign(new Error('private'), { code: 'SYNTHETIC_SECRET' }))).toBe('Error')
 })
 
+it('keeps a stable transport code so a bare code 0 is not the whole story', () => {
+  class TransportError extends Error { transportCode = 'UND_ERR_SOCKET' }
+  expect(sanitizeDetail(new TransportError('private detail'))).toBe('TransportError(UND_ERR_SOCKET)')
+  expect(sanitizeDetail(Object.assign(new Error('private'), { code: 0, transportCode: 'ECONNRESET' }))).toBe('Error[0](ECONNRESET)')
+  expect(sanitizeDetail(Object.assign(new Error('private'), { transportCode: 'SYNTHETIC_TOKEN' }))).toBe('Error')
+})
+
 it('reduces an untrusted detail to plain diagnostic fields without secrets', () => {
   expect(describeDetail({ code: 409, waitMs: 1000, reason: 'telegram-conflict', error: new Error('private'), nested: { token: 'x' } }))
     .toEqual({ code: 409, waitMs: 1000, reason: 'telegram-conflict' })
