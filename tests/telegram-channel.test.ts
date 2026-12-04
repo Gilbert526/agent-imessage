@@ -128,7 +128,7 @@ it('keeps all approval context and reserves space for the expiry status', async 
 })
 
 it('routes image, file and native voice sends for inbound and proactive owner messages',async()=>{
-  const {api,adapter,messages}=setup([inbound(1)])
+  const {api,adapter,messages,request}=setup([inbound(1)])
   const photo=vi.spyOn(api,'photo').mockResolvedValue(undefined),file=vi.spyOn(api,'file').mockResolvedValue(undefined),voice=vi.spyOn(api,'voice').mockResolvedValue(undefined)
   await adapter.start();await expect.poll(()=>messages.length).toBe(1)
   const media={bytes:Buffer.from('image'),name:'result.png',mimeType:'image/png'}
@@ -149,6 +149,8 @@ it('routes image, file and native voice sends for inbound and proactive owner me
     voiceCancellation.abort();expect(voice.mock.calls.at(-1)![3].aborted).toBe(true)
   }
   expect(photo).toHaveBeenCalledTimes(2);expect(file).toHaveBeenCalledTimes(2);expect(voice).toHaveBeenCalledTimes(2)
+  // The upload itself has no progress UI, so the voice send announces itself first.
+  expect(request.mock.calls.filter(c=>c[1]==='sendChatAction'&&(c[2] as {action:string}).action==='upload_voice')).toHaveLength(2)
 })
 it('accepts only compatible Telegram voice formats, not renamed WAV or Vorbis',()=>{
   const mp3={bytes:Buffer.from([0xff,0xfb,0x90,0x00,0x00]),name:'voice.mp3',mimeType:'audio/mpeg'}

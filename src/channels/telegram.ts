@@ -80,18 +80,18 @@ export class TelegramAdapter implements ChannelAdapter {
     const {token,ownerUserId} = this.credential
     return {id,text,nativeVoice:true,supportsNativeVoice:supportsTelegramVoice,
       send: async value => {
+        const parts = splitTelegramLines(value)
         let paused = 0
-        for (const [index, part] of splitTelegramLines(value).entries()) {
-          if (index > 0) {
-            const gap = Math.min(lineGap(part), Math.max(0, LINE_PAUSE_BUDGET_MS - paused))
-            if (gap > 0) {
-              // Keep "typing" alive across the gap: one sendChatAction outlives
-              // the longest pause, so the burst reads as one person still typing.
-              void this.api.request(token,'sendChatAction',{chat_id:ownerUserId,action:'typing'},signal).catch(()=>{})
-              await pause(signal, gap); paused += gap
-            }
-          }
+        for (const [index, part] of parts.entries()) {
           await this.api.request(token,'sendMessage',{chat_id:ownerUserId,text:part},signal)
+          const next = parts[index + 1]
+          if (next === undefined) break
+          // A delivered message clears the client's typing state, so re-arm it
+          // immediately: the gap then reads as "still typing" until the next
+          // bubble lands, whatever that gap works out to.
+          void this.api.request(token,'sendChatAction',{chat_id:ownerUserId,action:'typing'},signal).catch(()=>{})
+          const gap = Math.min(lineGap(next), Math.max(0, LINE_PAUSE_BUDGET_MS - paused))
+          if (gap > 0) { await pause(signal, gap); paused += gap }
         }
       },
       sendApproval: async (value, approvalToken, cancellation) => {
@@ -122,7 +122,13 @@ export class TelegramAdapter implements ChannelAdapter {
       },
       sendImage: (media, cancellation) => this.api.photo(token,ownerUserId,media,cancellation ? AbortSignal.any([signal,cancellation]) : signal),
       sendFile: (media, cancellation) => this.api.file(token,ownerUserId,media,cancellation ? AbortSignal.any([signal,cancellation]) : signal),
-      sendVoice: (media, cancellation) => this.api.voice(token,ownerUserId,media,cancellation ? AbortSignal.any([signal,cancellation]) : signal),
+      sendVoice: (media, cancellation) => {
+        const combined = cancellation ? AbortSignal.any([signal,cancellation]) : signal
+        // The upload has no visible progress; a chat action at least tells the
+        // owner the voice note is on its way before the bubble appears.
+        void this.api.request(token,'sendChatAction',{chat_id:ownerUserId,action:'upload_voice'},combined).catch(()=>{})
+        return this.api.voice(token,ownerUserId,media,combined)
+      },
       responding: async callback => {
         const typing = new AbortController(), combined = AbortSignal.any([signal,typing.signal])
         const work = (async()=>{
