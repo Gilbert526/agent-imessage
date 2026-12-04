@@ -23,8 +23,11 @@ import {QQBotSetupController} from './qqbot-setup.js'
 import {registerQQPresented} from './qqbot-presented.js'
 import {QQCommands} from './qqbot-commands.js'
 import type {AgentGroup} from '../shared/agents.js'
-import { sanitizeDetail, withDeadline, type ChannelLog } from '../shared/log.js'
+import { sanitizeDetail, describeDetail, withDeadline, type ChannelLog } from '../shared/log.js'
+import { createDiagnosticsLog } from '../shared/file-log.js'
 import { ensureVoiceInbox } from './voice-inbox.js'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 
 export const name = 'dsh-channels'
 export const inject = ['agents', 'llm', 'sessions', 'sessionPersistence', 'agentPresets', 'agentDefaultModel', 'permissionPresets', 'credentials', 'storageDomain', 'tools']
@@ -34,6 +37,10 @@ export type { Binding } from './config.js'
 export type Config = z.input<typeof pluginConfigSchema>
 // Native Settings owns revisions, persistence and volatile config publication.
 export const Config: typeof NativeConfig = NativeConfig
+/** Turn a human message into a stable kebab-case event name for the file log. */
+const eventName = (message: string) =>
+  message.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 63) || 'event'
+
 const mediaReceiptSchema = z.object({ callId: z.string(), name: z.string(), bytes: z.number().int().nonnegative(), mode: z.enum(['image', 'file', 'voice']), delivery: z.enum(['sending', 'sent', 'uncertain']) })
 const receiptSchema = z.object({ media: z.array(mediaReceiptSchema).max(32).optional(), id: z.string(), inputId: z.string(), sessionId: z.string(), delivery: z.enum(['pending', 'sending', 'sent', 'uncertain']), result: z.object({ text: z.string(), reason: z.string(), suppressed: z.boolean().optional() }).optional() })
 export const channelDomain = defineDomain({
@@ -46,8 +53,16 @@ export const channelDomain = defineDomain({
 /** Loading or saving disabled bindings never resolves credentials or starts consumers. */
 export async function apply(ctx: Context, config: Config | { bindings: Volatile<Binding[]>; agents?:Volatile<AgentGroup[]> } = {}): Promise<void> {
   const log = ctx.logger('dsh-channels')
-  // Provider errors can embed content or credentials; log only identity and safe system codes.
-  const report = (message: string, details?: unknown) => { log.warn(message); if (details !== undefined) log.warn(sanitizeDetail(details)) }
+  // Diagnostics live outside the workspace so OneDrive and the repo stay clean.
+  const diagnostics = createDiagnosticsLog(join(homedir(), '.dsh', 'logs', 'dsh-channels.log'))
+  // Provider errors can embed content or credentials, so only the identity and
+  // safe system codes reach the process log; the file sink applies its own
+  // allowlist on top of describeDetail.
+  const report = (message: string, details?: unknown) => {
+    log.warn(message)
+    if (details !== undefined) log.warn(sanitizeDetail(details))
+    diagnostics.event(eventName(message), describeDetail(details))
+  }
   const channelLog: ChannelLog = (event, detail) => report(event, detail)
   const read = () => pluginConfigSchema.parse({ bindings: config.bindings && 'get' in config.bindings ? config.bindings.get() : config.bindings ?? [], agents:config.agents && 'get' in config.agents ? config.agents.get() : config.agents ?? [] }).bindings
   const initial = read()
@@ -148,7 +163,12 @@ export async function apply(ctx: Context, config: Config | { bindings: Volatile<
       const onState = (state: RuntimeView) => {
         if(state.phase!=='listening')recovery=undefined
         bridge.setConnected(!signal.aborted && state.phase === 'listening')
-        stateChanged(state.phase, state.phase === 'retrying' ? state.retryReason : undefined)
+        // Retry reasons are shown while recovering; a terminal failure keeps the
+        // specific cause (telegram-401/403) instead of collapsing to "failed".
+        const reason = state.phase === 'retrying' ? state.retryReason
+          : state.phase === 'failed' ? (state.error.details?.[0] ?? state.error.code)
+          : undefined
+        stateChanged(state.phase, reason)
         if (state.phase === 'listening' && !signal.aborted) void recover().catch(() => {})
       }
       const c = binding.channel
@@ -160,7 +180,7 @@ export async function apply(ctx: Context, config: Config | { bindings: Volatile<
       } else if (c.kind === 'telegram') {
         const { TelegramAdapter } = await wait(import('../channels/telegram.js'))
         ensureActive()
-        adapter = new TelegramAdapter({ ...c, token: secret.value }, store, receive, onState)
+        adapter = new TelegramAdapter({ ...c, token: secret.value }, store, receive, onState, undefined, diagnostics.event)
       } else if(c.kind==='qqbot') {
         const {QQBotAdapter}=await wait(import('../channels/qqbot.js'))
         ensureActive()

@@ -14,7 +14,8 @@ const cleanup: Array<()=>Promise<unknown>> = []
 afterEach(async()=>{for (const fn of cleanup.splice(0).reverse()) await fn(); vi.restoreAllMocks()})
 const inbound = (id:number, extra = {}) => ({update_id:id,message:{message_id:id,from:{id:456,is_bot:false},chat:{id:456,type:'private'},text:'task',...extra}})
 function setup(batch: unknown[], receive?: (m: ChannelMessage)=>Promise<void>) {
-  const api = new TelegramApi(), messages: ChannelMessage[] = [], store = {state:{seen:[]} as RouteState,save:vi.fn(async()=>{})}
+  const api = new TelegramApi(), messages: ChannelMessage[] = [], events: Array<[string, Record<string, unknown> | undefined]> = []
+  const store = {state:{seen:[]} as RouteState,save:vi.fn(async()=>{})}
   let polled = false
   const request = vi.spyOn(api,'request').mockImplementation(async(_token,method,_body,signal)=>{
     if (method === 'getMe') return {id:123,is_bot:true}
@@ -22,9 +23,10 @@ function setup(batch: unknown[], receive?: (m: ChannelMessage)=>Promise<void>) {
     if (!polled) { polled=true; return batch }
     return new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(signal.reason),{once:true}))
   })
-  const adapter = new TelegramAdapter(credential,store,receive ?? (async m=>{messages.push(m)}),()=>{},api)
+  const adapter = new TelegramAdapter(credential,store,receive ?? (async m=>{messages.push(m)}),()=>{},api,
+    (name,fields)=>events.push([name,fields]))
   cleanup.push(()=>adapter.stop())
-  return {api,adapter,store,messages,request}
+  return {api,adapter,store,messages,request,events}
 }
 it('accepts only owner private text, ignores edited updates, rejects attachment captions and persists offsets',async()=>{
   const {adapter,store,messages,request} = setup([
@@ -215,11 +217,53 @@ it('distinguishes a DSH admission failure from Telegram polling without exposing
   expect(store.state.channelCursor).toBeUndefined()
 })
 
-it.each([401,403,409])('surfaces terminal Telegram error %s without token leakage',async code=>{
+it.each([401,403])('surfaces terminal Telegram error %s without token leakage',async code=>{
   const {adapter,request}=setup([])
   request.mockRejectedValue(new TelegramError(code))
   await adapter.start();await expect.poll(()=>adapter.state.phase).toBe('failed')
+  expect(adapter.state).toMatchObject({ phase: 'failed', error: { details: [`telegram-${code}`] } })
   expect(JSON.stringify(adapter.state)).not.toContain(credential.token)
+})
+it('treats a 409 poll conflict as recoverable and reconnects instead of dying', async () => {
+  const { adapter, request, events } = setup([])
+  let polls = 0
+  request.mockImplementation(async (_token, method, _body, signal) => {
+    if (method === 'getMe') return { id: 123, is_bot: true }
+    if (method !== 'getUpdates') return true
+    polls += 1
+    if (polls === 1) throw new TelegramError(409)
+    if (polls === 2) return []
+    return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }))
+  })
+  await adapter.start()
+  await expect.poll(() => adapter.state.phase).toBe('retrying')
+  expect(adapter.state).toMatchObject({ phase: 'retrying', retryReason: 'telegram-conflict' })
+  await expect.poll(() => adapter.state.phase, { timeout: 8000 }).toBe('listening')
+  expect(events.some(([name, fields]) => name === 'retry' && fields?.code === 409)).toBe(true)
+  expect(events.some(([name]) => name === 'connected')).toBe(true)
+  expect(JSON.stringify(events)).not.toContain(credential.token)
+})
+it('can start again after a terminal error cleared the consumer', async () => {
+  const { adapter, request } = setup([])
+  let attempts = 0
+  request.mockImplementation(async (_token, method) => {
+    if (method === 'getMe') return { id: 123, is_bot: true }
+    if (method === 'getUpdates') { attempts += 1; throw new TelegramError(401) }
+    return true
+  })
+  await adapter.start(); await expect.poll(() => adapter.state.phase).toBe('failed')
+  let resumed = 0
+  request.mockImplementation(async (_token, method, _body, signal) => {
+    if (method === 'getMe') return { id: 123, is_bot: true }
+    if (method === 'getUpdates') {
+      if (resumed++ === 0) return []
+      return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }))
+    }
+    return true
+  })
+  await adapter.start()
+  await expect.poll(() => adapter.state.phase).toBe('listening')
+  expect(attempts).toBe(1)
 })
 it('never retries ambiguous photo delivery and does not fetch for cancelled media sends',async()=>{
   const fetcher=vi.fn(async()=>{throw new Error(credential.token)})

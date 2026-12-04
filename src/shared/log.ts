@@ -1,8 +1,32 @@
+import type { LogFields } from './file-log.js'
+
 /** Internal diagnostic sink. Provider details are untrusted and must never be serialized directly. */
 export type ChannelLog = (event: string, detail?: unknown) => void
 
 /** Default sink for tests and for call sites that do not pass one. */
 export const silentLog: ChannelLog = () => {}
+
+/**
+ * Reduce one untrusted detail to fields the diagnostics log may persist.
+ * Strings still pass through the log sink's own allowlist, which refuses
+ * anything shaped like a provider credential.
+ */
+export function describeDetail(detail: unknown): LogFields {
+  if (detail === undefined) return {}
+  if (typeof detail === 'number' || typeof detail === 'boolean') return { detail }
+  if (typeof detail === 'string') return { detail }
+  if (detail instanceof Error) return { error: sanitizeDetail(detail) }
+  if (typeof detail === 'object' && detail !== null) {
+    const fields: LogFields = {}
+    for (const [key, value] of Object.entries(detail)) {
+      if (typeof value === 'number' && Number.isFinite(value)) fields[key] = value
+      else if (typeof value === 'boolean') fields[key] = value
+      else if (typeof value === 'string') fields[key] = value
+    }
+    return fields
+  }
+  return {}
+}
 
 /** Keep diagnostic identity, never arbitrary provider messages or objects. */
 export function sanitizeDetail(detail: unknown): string {

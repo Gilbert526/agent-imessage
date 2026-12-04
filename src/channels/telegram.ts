@@ -4,6 +4,8 @@ import type { ChannelAdapter, ChannelMessage } from './types.js'
 import { TelegramApi, TelegramError, supportsTelegramVoice } from './telegram-api.js'
 import { pause, record } from './weixin-api.js'
 import { approvalStatus, APPROVAL_STATUS_RESERVE } from './approval.js'
+import type { LogEvent } from '../shared/file-log.js'
+import { sanitizeDetail } from '../shared/log.js'
 
 export function splitTelegramText(text: string, limit = 4096): string[] {
   const result: string[] = []; let part = ''
@@ -67,6 +69,9 @@ const approvalCallback = /^dsh:(approve|deny):(a-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-
 
 export interface TelegramCredential { token: string; botId: string; ownerUserId: string }
 
+/** A silent listener stays visible in the log at least this often. */
+const HEARTBEAT_MS = 10 * 60_000
+
 /** One long-poll consumer per bot, accepting only the configured owner's private DM. */
 export class TelegramAdapter implements ChannelAdapter {
   state: RuntimeView = {phase:'stopped'}
@@ -77,19 +82,30 @@ export class TelegramAdapter implements ChannelAdapter {
     private readonly store: {state: RouteState; save(): Promise<void>},
     private readonly onMessage: (message: ChannelMessage) => Promise<void>,
     private readonly onState: (state: RuntimeView) => void,
-    private readonly api = new TelegramApi()) {}
+    private readonly api = new TelegramApi(),
+    private readonly log: LogEvent = () => {}) {}
   private publish(state: RuntimeView) { this.state = state; this.onState(state) }
   async start() {
     await this.stopping
     if (this.controller) return
-    this.controller = new AbortController()
+    const controller = new AbortController()
+    this.controller = controller
     this.publish({phase:'starting'})
-    this.task = this.run(this.controller.signal).catch(()=>{
-      if (this.controller && !this.controller.signal.aborted) this.publish({phase:'failed',error:{code:'runtime-failed',message:'Telegram 连接停止，请重试。'}})
+    this.log('start')
+    this.task = this.run(controller.signal).catch(error=>{
+      if (this.controller === controller && !controller.signal.aborted) {
+        this.publish({phase:'failed',error:{code:'runtime-failed',message:'Telegram 连接停止，请重试。'}})
+        this.log('runtime-stopped', {error:sanitizeDetail(error)})
+      }
+    }).finally(()=>{
+      // A run that ended on its own leaves no live consumer behind; clearing the
+      // controller lets a later start() really try again instead of returning.
+      if (this.controller === controller) this.controller = undefined
     })
   }
   stop(): Promise<void> {
     if (this.stopping) return this.stopping
+    this.log('stop')
     this.controller?.abort(); this.controller = undefined
     this.publish({phase:'stopped'})
     this.stopping = Promise.resolve(this.task).finally(()=>{this.stopping=undefined})
@@ -201,7 +217,7 @@ export class TelegramAdapter implements ChannelAdapter {
     await acknowledgement
   }
   private async run(signal: AbortSignal) {
-    let verified = false, failures = 0
+    let verified = false, failures = 0, lastSuccess = 0, lastHeartbeat = 0
     while (!signal.aborted) {
       let retryReason: TelegramRetryReason = 'telegram-verify'
       try {
@@ -217,7 +233,14 @@ export class TelegramAdapter implements ChannelAdapter {
         signal.throwIfAborted()
         if (!Array.isArray(batch)) throw new TelegramError(0)
         failures = 0
-        if (this.state.phase !== 'listening') this.publish({phase:'listening',connectedAt:Date.now()})
+        const at = Date.now(), idleMs = lastSuccess === 0 ? undefined : at - lastSuccess
+        lastSuccess = at
+        if (this.state.phase !== 'listening') {
+          this.publish({phase:'listening',connectedAt:at})
+          this.log('connected', {idleMs})
+          lastHeartbeat = at
+        } else if (batch.length > 0) this.log('batch', {updates:batch.length})
+        else if (at - lastHeartbeat >= HEARTBEAT_MS) { this.log('heartbeat', {idleMs}); lastHeartbeat = at }
         for (const item of batch) {
           signal.throwIfAborted()
           retryReason = 'telegram-poll'
@@ -244,12 +267,23 @@ export class TelegramAdapter implements ChannelAdapter {
         await pause(signal,250)
       } catch (error) {
         if (signal.aborted) return
-        if (error instanceof TelegramError && [401,403,409].includes(error.code)) {
-          this.publish({phase:'failed',error:{code:'runtime-failed',message:error.code === 409 ? 'Telegram 存在其他轮询或 Webhook，请关闭冲突连接后重试。' : 'Telegram 授权失败，请检查 Bot Token 与账号。'}})
+        const code = error instanceof TelegramError ? error.code : 0
+        // 401/403 mean the credential itself is dead: reconnecting cannot help and
+        // would only burn Telegram's rate limit. A 409 means another consumer still
+        // holds the update queue (a half-closed long poll after a network blip),
+        // which clears itself, so it backs off and keeps polling.
+        if (code === 401 || code === 403) {
+          const reason = code === 401 ? 'telegram-401' : 'telegram-403'
+          this.publish({phase:'failed',error:{code:'runtime-failed',
+            message:code === 401 ? 'Telegram 授权失败，Bot Token 可能已失效，请检查后重试。' : 'Telegram 拒绝访问，机器人可能已被停用或拉黑。',
+            details:[reason]}})
+          this.log('terminal', {code})
           return
         }
+        if (code === 409) retryReason = 'telegram-conflict'
         const wait = Math.max(error instanceof TelegramError ? error.retryAfter : 0,Math.min(60_000,1000 * 2 ** Math.min(failures++,6)))
         this.publish({phase:'retrying',attempt:failures,retryAt:Date.now()+wait,retryReason})
+        this.log('retry', {code, attempt:failures, waitMs:wait, reason:retryReason})
         await pause(signal,wait)
       }
     }

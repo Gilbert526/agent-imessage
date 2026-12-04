@@ -26,6 +26,8 @@ export type TelegramRetryReason =
   | 'telegram-poll'
   | 'telegram-admission'
   | 'telegram-checkpoint'
+  /** Another consumer still held the update queue; the conflict clears by waiting. */
+  | 'telegram-conflict'
 
 export interface RuntimeRetrying {
   /** Discriminator for reconnect backoff. */

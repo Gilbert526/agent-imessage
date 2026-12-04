@@ -1,7 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import type { Binding } from './index.js'
-import type { TelegramRetryReason } from '../types.js'
 import { withDeadline } from '../shared/log.js'
 
 declare module '@deepseek-ai/cordis' { interface Context { channelsController: ChannelsController } }
@@ -16,7 +15,7 @@ export class BindingActivationError extends Error {
     super(message ?? code, options)
   }
 }
-type Factory = (binding: Binding, signal: AbortSignal, state: (phase: string, retryReason?: TelegramRetryReason) => void) => Promise<BindingResource>
+type Factory = (binding: Binding, signal: AbortSignal, state: (phase: string, reason?: string) => void) => Promise<BindingResource>
 type Logger = (message: string, details?: unknown) => void
 const fingerprint = (binding: Binding) => JSON.stringify(binding)
 
