@@ -243,6 +243,15 @@ it.each([401,403])('surfaces terminal Telegram error %s without token leakage',a
   expect(adapter.state).toMatchObject({ phase: 'failed', error: { details: [`telegram-${code}`] } })
   expect(JSON.stringify(adapter.state)).not.toContain(credential.token)
 })
+it('keeps announcing the upload while a slow voice note is streaming', async () => {
+  const { adapter, messages, request, api } = setup([inbound(1)])
+  await adapter.start(); await expect.poll(()=>messages.length).toBe(1)
+  vi.spyOn(api,'voice').mockImplementation(async () => { await new Promise(resolve => setTimeout(resolve, 4500)) })
+  const audio = { bytes: opusFixture(), name: 'voice.ogg', mimeType: 'audio/ogg' }
+  await messages[0]!.sendVoice(audio, new AbortController().signal)
+  const announces = request.mock.calls.filter(c=>c[1]==='sendChatAction'&&(c[2] as {action:string}).action==='upload_voice')
+  expect(announces.length).toBeGreaterThanOrEqual(2)
+})
 it('treats a 409 poll conflict as recoverable and reconnects instead of dying', async () => {
   const { adapter, request, events } = setup([])
   let polls = 0

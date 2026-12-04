@@ -136,12 +136,17 @@ export class TelegramAdapter implements ChannelAdapter {
     let mediaPhase = false
     const withMediaPhase = async <T>(action: string, combined: AbortSignal, work: () => Promise<T>): Promise<T> => {
       mediaPhase = true
-      try {
-        // The upload has no visible progress; announce it first and let the
-        // action land before the payload appears.
-        await this.api.request(token,'sendChatAction',{chat_id:ownerUserId,action},combined).catch(()=>{})
-        return await work()
-      } finally { mediaPhase = false }
+      const stop = new AbortController()
+      const beatSignal = AbortSignal.any([combined, stop.signal])
+      // A chat action expires after about five seconds; an 11s upload would
+      // otherwise lose its status halfway. Beat it like the typing heartbeat.
+      const beat = (async () => {
+        while (!beatSignal.aborted) {
+          await this.api.request(token,'sendChatAction',{chat_id:ownerUserId,action},beatSignal).catch(()=>{})
+          try { await pause(beatSignal, 4000) } catch { break }
+        }
+      })()
+      try { return await work() } finally { mediaPhase = false; stop.abort(); await beat }
     }
     // One text delivery shared by the final reply and mid-turn segments.
     const sendText = async (value: string) => {
