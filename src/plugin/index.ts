@@ -216,12 +216,25 @@ export async function apply(ctx: Context, config: Config | { bindings: Volatile<
       }
       const destination = adapter.approvalMessage?.bind(adapter)
       if (destination) {
-        unregisterApprovals = registerSharedApprovals(ctx, ({ agent }) => {
+        unregisterApprovals = registerSharedApprovals(ctx, request => {
+          const { agent } = request
           const state = table.get(key)
-          return !!state && state.sessionId === agent.id && agent.session.id === agent.id
-            && agent.session.header.cwd === cwd && ctx.agents.get(agent.id) === agent
-            && ownsSession(agent.id, scopeKey, state.legacyIdentity)
-        }, (scope, settled) => bridge.approveShared(scope, destination, settled))
+          // Name the first gate that failed: the desktop dialog appears either
+          // way, so a silent gate is indistinguishable from a silent channel.
+          const reason = !state ? 'no-row'
+            : state.sessionId !== agent.id ? 'session-mismatch'
+            : agent.session.id !== agent.id ? 'session-id-mismatch'
+            : agent.session.header.cwd !== cwd ? 'cwd-mismatch'
+            : ctx.agents.get(agent.id) !== agent ? 'agent-mismatch'
+            : !ownsSession(agent.id, scopeKey, state.legacyIdentity) ? 'scope-mismatch'
+            : undefined
+          // GUI turns also reach this answerer; only a channel-shaped session is
+          // ours to explain (and only it can be the one that stays silent).
+          if (reason !== undefined && agent.id.startsWith('channels-')) {
+            bindingLog('approval-owner-miss', { reason, session: agent.id.slice(-8) })
+          }
+          return reason === undefined
+        }, (scope, settled) => bridge.approveShared(scope, destination, settled), bindingLog)
       }
       starting = Promise.resolve().then(() => { ensureActive(); return adapter!.start() }).finally(() => { startSettled = true })
       await wait(starting); ensureActive()

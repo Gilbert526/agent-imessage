@@ -6,6 +6,8 @@ import { UserQuestionError, type AskUserQuestionAnswer, type AskUserQuestionItem
 import type { ApprovalInteraction, QuestionInteraction, InteractionScope } from './interaction-types.js'
 import { bounded } from './delivery.js'
 import { approvalStatus, type ApprovalPromptOutcome } from '../channels/approval.js'
+import { sanitizeDetail } from '../shared/log.js'
+import type { LogEvent } from '../shared/file-log.js'
 
 const MAX_PROMPT = 12000
 const option = z.object({label:z.string().min(1),description:z.string().optional()}).strict()
@@ -72,7 +74,11 @@ const invalid = () => new Error('请求已失效、尚未送达或不属于本�
 /** Ephemeral reply capabilities only; native DSH retains policy, audit and execution. */
 export class ChannelInteractions {
   private readonly pending = new Map<string,Pending>()
-  constructor(private readonly healthy:()=>boolean,private readonly timeoutMs=120000) {}
+  constructor(private readonly healthy:()=>boolean,private readonly timeoutMs=120000,private readonly log:LogEvent=()=>{}) {}
+  /** Diagnostics must never decide an approval: a broken sink is swallowed here. */
+  private note(event:string,fields?:Parameters<LogEvent>[1]):void {
+    try { this.log(event, fields) } catch { /* approval flow is unaffected */ }
+  }
   async approval(scope:ApprovalInteraction,message:ChannelMessage, settled?:Promise<ApprovalOutcome>):Promise<ApprovalOutcome> {
     const informed = scope.displayReason?.zh?.trim() || scope.displayReason?.en?.trim() || scope.reason?.trim()
     if(!informed) return 'unavailable' // Never ask for an uninformed grant.
@@ -89,12 +95,23 @@ export class ChannelInteractions {
       const action = scope.toolName === 'channel_send_media' ? '发送媒体或附件' : scope.toolName
       const prompt = `DSH 单次审批\n${action}\n${informed}\n\n本渠道 ${seconds} 秒内有效，也可在 DSH 桌面处理。`
       if (prompt.length > MAX_PROMPT) return 'unavailable'
+      // Where the channel prompt stops is otherwise invisible: record the three
+      // gates the owner never sees (health, live scope, actual hand-off).
+      this.note('approval-prompt', { stage:'enter', healthy:this.healthy(), live:current(scope), buttons:true, settled:settled!==undefined })
       const result = await this.wait(token, 'approval', scope, async signal => {
-        const update = await sendApproval(prompt, token, signal)
-        if (update) presentation.delivered(update)
+        try {
+          const update = await sendApproval(prompt, token, signal)
+          this.note('approval-prompt', { stage:'sent', update:update!==undefined })
+          if (update) presentation.delivered(update)
+        } catch (error) {
+          this.note('approval-prompt', { stage:'send-failed', error:sanitizeDetail(error) })
+          throw error
+        }
       })
+      this.note('approval-prompt', { stage:'done', end:result.end })
       return presentation.finish(result)
     }
+    this.note('approval-prompt', { stage:'enter', healthy:this.healthy(), live:current(scope), buttons:false, settled:settled!==undefined })
     const prompt = settled
       ? `DSH 单次审批\n${scope.toolName}\n${informed}\n\n批准：/approve ${token}\n拒绝：/deny ${token}\n也可在 DSH 桌面处理，任选一端。有效期 ${seconds} 秒。`
       : `DSH 单次审批\n会话：${scope.sessionId}\n轮次：${scope.turn}\n工具：${scope.toolName}\n${scope.callId ? `调用：${scope.callId}\n` : ''}原因：${informed}\n\n仅批准这一次请求，不改变宿主权限。\n/approve ${token}\n/deny ${token}\n有效期 ${Math.ceil(this.timeoutMs/1000)} 秒。`

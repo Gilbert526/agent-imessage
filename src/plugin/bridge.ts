@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto'
 import type { BindingCommands } from './commands.js'
 import { ChannelInteractions } from './interactions.js'
 import { bounded } from './delivery.js'
-import { silentLog, type ChannelLog } from '../shared/log.js'
+import { sanitizeDetail, silentLog, type ChannelLog } from '../shared/log.js'
+import type { LogEvent } from '../shared/file-log.js'
 import type { LegacySessionIdentity } from './identity.js'
 import type { ApprovalOutcome } from '@deepseek-ai/dsh-user-approval'
 import type { ApprovalInteraction, InteractionHandlers } from './interaction-types.js'
@@ -60,12 +61,25 @@ export class ChannelBridge {
   private closed = false
   private generation = 0
   private connected = true
-  private readonly interactions = new ChannelInteractions(() => this.connected && !this.closed)
-  constructor(private readonly host: NativeHost, private readonly store: BindingStore, private readonly commands?: BindingCommands, private readonly log: ChannelLog = silentLog) { }
+  private readonly interactions: ChannelInteractions
+  constructor(private readonly host: NativeHost, private readonly store: BindingStore, private readonly commands?: BindingCommands, private readonly log: ChannelLog = silentLog, private readonly diagnose: LogEvent = () => {}) {
+    this.interactions = new ChannelInteractions(() => this.connected && !this.closed, 120_000, diagnose)
+  }
   setConnected(healthy: boolean): void {this.connected=healthy;if(!healthy)this.interactions.cancel()}
   async approveShared(scope: ApprovalInteraction, destination: () => Promise<ChannelMessage>, settled: Promise<ApprovalOutcome>): Promise<ApprovalOutcome> {
-    if (!this.connected || this.closed || this.store.read().sessionId !== scope.sessionId) return 'unavailable'
-    return this.interactions.approval(scope, await destination(), settled)
+    if (!this.connected || this.closed || this.store.read().sessionId !== scope.sessionId) {
+      // The desktop prompt still appears after this returns unavailable, so the
+      // reason has to be recorded here or the channel silence looks identical.
+      this.diagnose('approval-unavailable', { connected: this.connected, closed: this.closed,
+        session: this.store.read().sessionId === scope.sessionId ? 'match' : 'mismatch' })
+      return 'unavailable'
+    }
+    let message: ChannelMessage
+    try { message = await destination() } catch (error) {
+      this.diagnose('approval-unavailable', { reason: 'destination', error: sanitizeDetail(error) })
+      throw error
+    }
+    return this.interactions.approval(scope, message, settled)
   }
   deliverExternal(id:string,sessionId:string,result:NativeResult,destination:(id:string)=>Promise<ChannelMessage>):Promise<void>{
     const work=(async()=>{
