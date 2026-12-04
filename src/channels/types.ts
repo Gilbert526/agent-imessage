@@ -25,6 +25,8 @@ export interface ChannelMessage {
   responding<T>(callback: () => Promise<T>): Promise<T>
   /** Send one plain-text message to the same DM. */
   send(text: string): Promise<void>
+  /** Command replies: jump the channel's outbound queue where one exists. */
+  sendPriority?(text: string): Promise<void>
   /** Show approve/deny controls for one request at the fixed binding destination. */
   sendApproval?(text: string, token: string, signal: AbortSignal): Promise<void | ((outcome: ApprovalPromptOutcome) => Promise<void>)>
   /** Send one image to the same DM, using provider photo delivery when available.

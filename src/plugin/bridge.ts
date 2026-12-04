@@ -307,7 +307,12 @@ export class ChannelBridge {
       })
       if (!claimed) return
       let delivery: Receipt['delivery'] = 'sent'
-      try { await bounded(message.send(receipt.result.text || `DSH 已结束：${receipt.result.reason}`), 30000, this.bindingStop.signal) }
+      // Command replies jump the outbound queue where the channel has one: a
+      // /status answer must not wait behind a burst of chat bubbles.
+      const text = receipt.result.text || `DSH 已结束：${receipt.result.reason}`
+      const call = receipt.result.reason === 'command' && message.sendPriority
+        ? message.sendPriority(text) : message.send(text)
+      try { await bounded(call, 30000, this.bindingStop.signal) }
       catch (error) { this.log('delivery-uncertain', error); delivery = 'uncertain' }
       // A crash or failed commit here leaves 'sending'; recovery quarantines it.
       await this.serial(() => this.replace({ ...receipt, delivery }))

@@ -2,6 +2,7 @@ import type { RouteState } from '../channels/state.js'
 import type { RuntimeView, TelegramRetryReason } from '../types.js'
 import type { ChannelAdapter, ChannelMessage } from './types.js'
 import { TelegramApi, TelegramError, supportsTelegramVoice } from './telegram-api.js'
+import { OutboundQueue } from './telegram-queue.js'
 import { pause, record } from './weixin-api.js'
 import { approvalStatus, APPROVAL_STATUS_RESERVE } from './approval.js'
 import type { LogEvent, LogFields } from '../shared/file-log.js'
@@ -88,9 +89,16 @@ export class ChatActionKeeper {
     holder.onAbort = () => this.release(holder)
     this.holders.add(holder)
     signal.addEventListener('abort', holder.onAbort, { once: true })
-    if (immediate) this.beat(holder)
+    if (immediate) this.pulse(holder.action, holder.signal)
     this.schedule()
     return () => this.release(holder)
+  }
+  /** One shot status beat; it never joins the repeating line. */
+  pulse(action: string, signal: AbortSignal): void {
+    if (signal.aborted) return
+    // An immediate typing beat must not steal a live upload's status.
+    if (action === 'typing' && this.upload()) return
+    try { void this.send(action, signal).catch(() => {}) } catch { /* status is best effort */ }
   }
   private upload(): ChatActionHolder | undefined {
     for (const holder of this.holders) if (holder.action.startsWith('upload_')) return holder
@@ -110,13 +118,9 @@ export class ChatActionKeeper {
     this.timer.unref?.()
   }
   /** A repeating beat; an upload owns the line while it runs. */
-  private beat(holder?: ChatActionHolder): void {
-    const owner = this.upload()
-    // An immediate typing beat must not steal a live upload's status.
-    if (holder && holder.action === 'typing' && owner) return
-    const chosen = holder ?? owner ?? [...this.holders][0]
-    if (!chosen || chosen.signal.aborted) return
-    try { void this.send(chosen.action, chosen.signal).catch(() => {}) } catch { /* status is best effort */ }
+  private beat(): void {
+    const chosen = this.upload() ?? [...this.holders][0]
+    if (chosen) this.pulse(chosen.action, chosen.signal)
   }
 }
 
@@ -133,12 +137,19 @@ export class TelegramAdapter implements ChannelAdapter {
   private controller: AbortController | undefined
   private task: Promise<void> | undefined
   private stopping: Promise<void> | undefined
+  private readonly statuses: ChatActionKeeper
+  private readonly outbound: OutboundQueue
   constructor(private readonly credential: TelegramCredential,
     private readonly store: {state: RouteState; save(): Promise<void>},
     private readonly onMessage: (message: ChannelMessage) => Promise<void>,
     private readonly onState: (state: RuntimeView) => void,
     private readonly api = new TelegramApi(),
-    private readonly log: LogEvent = () => {}) {}
+    private readonly log: LogEvent = () => {}) {
+    // One status line and one outbound order per bot: a private DM is one place.
+    this.statuses = new ChatActionKeeper((action, signal) =>
+      this.api.request(credential.token,'sendChatAction',{chat_id:credential.ownerUserId,action},signal))
+    this.outbound = new OutboundQueue(this.statuses, { pause })
+  }
   private publish(state: RuntimeView) { this.state = state; this.onState(state) }
   async start() {
     await this.stopping
@@ -162,6 +173,9 @@ export class TelegramAdapter implements ChannelAdapter {
     if (this.stopping) return this.stopping
     this.log('stop')
     this.controller?.abort(); this.controller = undefined
+    // Nothing queued survives a stop: every pending item is rejected, and the
+    // one in flight fails through its own abort signal.
+    this.outbound.cancel(new Error('Telegram is not connected'))
     this.publish({phase:'stopped'})
     this.stopping = Promise.resolve(this.task).finally(()=>{this.stopping=undefined})
     return this.stopping
@@ -184,64 +198,54 @@ export class TelegramAdapter implements ChannelAdapter {
       throw error
     }
   }
+  /** Announce a media status, hold it through the transfer, then release. */
+  private async mediaPhase(action: string, signal: AbortSignal, timing: LogFields | undefined, run: () => Promise<void>): Promise<void> {
+    const {token,ownerUserId} = this.credential
+    const release = this.statuses.hold(action, signal)
+    const announced = Date.now()
+    try {
+      // Announce once and await it, so the status is on screen before the
+      // transfer starts. A stalled announce is bounded: it must not own the
+      // delivery window.
+      await this.api.request(token,'sendChatAction',{chat_id:ownerUserId,action},
+        AbortSignal.any([signal, AbortSignal.timeout(ANNOUNCE_TIMEOUT_MS)])).catch(()=>{})
+      if (timing) timing.actionMs = Date.now() - announced
+      const started = Date.now()
+      try { await run() } finally { if (timing) timing.uploadMs = Date.now() - started }
+    } finally { release() }
+  }
   private message(id: string, text: string, signal: AbortSignal): ChannelMessage {
     const {token,ownerUserId} = this.credential
-    // Every status update for this message object passes one keeper, so typing
-    // can never erase an upload's line (or the reverse).
-    const keeper = new ChatActionKeeper((action, beatSignal) =>
-      this.api.request(token,'sendChatAction',{chat_id:ownerUserId,action},beatSignal))
-    // An upload owns the client status line while it runs; the typing heartbeat
-    // checks this so neither overwrites the other.
-    let mediaPhase = false
-    const withMediaPhase = async <T>(action: string, combined: AbortSignal, work: (announceMs: number) => Promise<T>): Promise<T> => {
-      mediaPhase = true
-      const stop = new AbortController()
-      const beatSignal = AbortSignal.any([combined, stop.signal])
-      // The upload holder exists from the first moment, so a concurrent typing
-      // heartbeat can never race the announce.
-      const release = keeper.hold(action, beatSignal)
-      const announce = async () => {
-        const started = Date.now()
-        // Announce once and await it, so the status is on screen before the
-        // transfer starts and its cost stays measurable. A stalled announce is
-        // bounded: it must not own the delivery window.
-        await this.api.request(token,'sendChatAction',{chat_id:ownerUserId,action},
-          AbortSignal.any([beatSignal, AbortSignal.timeout(ANNOUNCE_TIMEOUT_MS)])).catch(()=>{})
-        return Date.now() - started
-      }
-      const announceMs = await announce()
-      try { return await work(announceMs) } finally { mediaPhase = false; stop.abort(); release() }
-    }
     // One text delivery shared by the final reply and mid-turn segments.
-    const sendText = async (value: string) => {
+    const sendText = async (value: string, priority = false) => {
       const parts = splitTelegramLines(value)
+      if (parts.length === 0) return
+      const gaps = planLineGaps(parts)
+      // Whole-burst deadline: the queue clamps each idle beat to what is left, so
+      // a slow proxy cannot stretch the burst past the receipt's 30s bound.
+      const deadline = Date.now() + LINE_PAUSE_BUDGET_MS
+      const batch = new AbortController()
+      const combined = AbortSignal.any([signal, batch.signal])
       return this.deliver('text', async () => {
-        const gaps = planLineGaps(parts)
-        // Whole-burst deadline: the chat-action round trips count too, so the
-        // delivery stays inside the 30s bound even on a slow proxy.
-        const deadline = Date.now() + LINE_PAUSE_BUDGET_MS
-        // A single slow sendMessage still reads as "typing": the keeper spends a
-        // beat only once the transfer outlives its first four-second interval.
-        const release = keeper.hold('typing', signal)
-        try {
-          for (const [index, part] of parts.entries()) {
-            await this.api.request(token,'sendMessage',{chat_id:ownerUserId,text:part},signal)
-            const gap = gaps[index]
-            if (gap === undefined) break
-            // A delivered message clears the client's typing state, so re-arm it
-            // and wait for it to land before the pause starts. Fire-and-forget put
-            // the request in flight past the next bubble, so the indicator only
-            // showed up after the last line. An upload owns the status line, so
-            // do not steal it back while one is running.
-            if (!mediaPhase) await this.api.request(token,'sendChatAction',{chat_id:ownerUserId,action:'typing'},signal).catch(()=>{})
-            const wait = Math.min(gap, Math.max(0, deadline - Date.now()))
-            if (wait > 0) await pause(signal, wait)
-          }
-        } finally { release() }
+        const jobs = parts.map((part, index) => this.outbound.enqueue({
+          id: `${id}:text:${index}`,
+          lane: priority ? 'priority' : 'normal',
+          gapBefore: index === 0 ? 0 : (gaps[index - 1] ?? 0),
+          deadline,
+          signal: combined,
+          run: async () => { await this.api.request(token,'sendMessage',{chat_id:ownerUserId,text:part},combined) },
+        }))
+        // One failed bubble stops the rest of its batch; bubbles already sent
+        // stay sent, exactly like the old in-order loop.
+        const tracked = jobs.map(job => job.catch(error => { batch.abort(); throw error }))
+        for (const result of await Promise.allSettled(tracked)) {
+          if (result.status === 'rejected') throw result.reason
+        }
       }, { parts: parts.length })
     }
     return {id,text,nativeVoice:true,supportsNativeVoice:supportsTelegramVoice,
       send: value => sendText(value),
+      sendPriority: value => sendText(value, true),
       relayText: value => sendText(value),
       sendApproval: (value, approvalToken, cancellation) => this.deliver('approval', async () => {
         const combined = AbortSignal.any([signal, cancellation])
@@ -269,32 +273,40 @@ export class TelegramAdapter implements ChannelAdapter {
           }, AbortSignal.any([signal, AbortSignal.timeout(3000)]))
         }
       }),
-      sendImage: (media, cancellation) => this.deliver('image', () => {
+      sendImage: (media, cancellation) => {
         const combined = cancellation ? AbortSignal.any([signal,cancellation]) : signal
-        return withMediaPhase('upload_photo', combined, () => this.api.photo(token,ownerUserId,media,combined))
-      }),
-      sendFile: (media, cancellation) => this.deliver('file', () => {
+        return this.deliver('image', async () => {
+          await this.outbound.enqueue({
+            id: `${id}:image`, lane: 'normal', gapBefore: 0, signal: combined,
+            run: () => this.mediaPhase('upload_photo', combined, undefined, () => this.api.photo(token,ownerUserId,media,combined)),
+          })
+        })
+      },
+      sendFile: (media, cancellation) => {
         const combined = cancellation ? AbortSignal.any([signal,cancellation]) : signal
-        return withMediaPhase('upload_document', combined, () => this.api.file(token,ownerUserId,media,combined))
-      }),
+        return this.deliver('file', async () => {
+          await this.outbound.enqueue({
+            id: `${id}:file`, lane: 'normal', gapBefore: 0, signal: combined,
+            run: () => this.mediaPhase('upload_document', combined, undefined, () => this.api.file(token,ownerUserId,media,combined)),
+          })
+        })
+      },
       sendVoice: (media, cancellation) => {
-        // The announce round trip and the upload share one delivery window, and
-        // a stalled proxy can hide which half ate it. Record both halves.
+        // The announce and the upload are timed separately, so a stalled start
+        // stays distinguishable from a stalled transfer.
         const timing: LogFields = {}
-        return this.deliver('voice', () => {
-          const combined = cancellation ? AbortSignal.any([signal,cancellation]) : signal
-          return withMediaPhase('upload_voice', combined, async announceMs => {
-            timing.actionMs = announceMs
-            const started = Date.now()
-            try { return await this.api.voice(token,ownerUserId,media,combined) }
-            finally { timing.uploadMs = Date.now() - started }
+        const combined = cancellation ? AbortSignal.any([signal,cancellation]) : signal
+        return this.deliver('voice', async () => {
+          await this.outbound.enqueue({
+            id: `${id}:voice`, lane: 'normal', gapBefore: 0, signal: combined,
+            run: () => this.mediaPhase('upload_voice', combined, timing, () => this.api.voice(token,ownerUserId,media,combined)),
           })
         }, timing)
       },
       responding: async callback => {
         // The keeper owns the status line: a live upload beats typing, and the
         // heartbeat stops as soon as the turn stops.
-        const release = keeper.hold('typing', signal, true)
+        const release = this.statuses.hold('typing', signal, true)
         try { return await callback() } finally { release() }
       },
     }
