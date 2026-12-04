@@ -36,6 +36,8 @@ const FAST_LINE_MS_PER_CHAR = 33
 const LINE_PAUSE_BUDGET_MS = 18_000
 /** Normalization never squeezes a bubble below a visible beat. */
 const MIN_LINE_PAUSE_MS = 150
+/** Telegram expires a chat action after about five seconds; beat well inside it. */
+const CHAT_ACTION_HEARTBEAT_MS = 4_000
 
 /**
  * One chat message per non-empty line, so a reply arrives as a short burst of
@@ -134,19 +136,27 @@ export class TelegramAdapter implements ChannelAdapter {
     // An upload owns the client status line while it runs; the typing heartbeat
     // checks this so neither overwrites the other.
     let mediaPhase = false
-    const withMediaPhase = async <T>(action: string, combined: AbortSignal, work: () => Promise<T>): Promise<T> => {
+    const withMediaPhase = async <T>(action: string, combined: AbortSignal, work: (announceMs: number) => Promise<T>): Promise<T> => {
       mediaPhase = true
       const stop = new AbortController()
       const beatSignal = AbortSignal.any([combined, stop.signal])
-      // A chat action expires after about five seconds; an 11s upload would
-      // otherwise lose its status halfway. Beat it like the typing heartbeat.
+      const announce = async () => {
+        const started = Date.now()
+        await this.api.request(token,'sendChatAction',{chat_id:ownerUserId,action},beatSignal).catch(()=>{})
+        return Date.now() - started
+      }
+      // Announce once and await it, so the status is on screen before the
+      // transfer starts and its cost is measurable; then keep it alive, because
+      // a chat action expires after about five seconds.
+      const announceMs = await announce()
       const beat = (async () => {
         while (!beatSignal.aborted) {
+          try { await pause(beatSignal, CHAT_ACTION_HEARTBEAT_MS) } catch { break }
+          if (beatSignal.aborted) break
           await this.api.request(token,'sendChatAction',{chat_id:ownerUserId,action},beatSignal).catch(()=>{})
-          try { await pause(beatSignal, 4000) } catch { break }
         }
       })()
-      try { return await work() } finally { mediaPhase = false; stop.abort(); await beat }
+      try { return await work(announceMs) } finally { mediaPhase = false; stop.abort(); await beat }
     }
     // One text delivery shared by the final reply and mid-turn segments.
     const sendText = async (value: string) => {
@@ -163,8 +173,9 @@ export class TelegramAdapter implements ChannelAdapter {
           // A delivered message clears the client's typing state, so re-arm it
           // and wait for it to land before the pause starts. Fire-and-forget put
           // the request in flight past the next bubble, so the indicator only
-          // showed up after the last line.
-          await this.api.request(token,'sendChatAction',{chat_id:ownerUserId,action:'typing'},signal).catch(()=>{})
+          // showed up after the last line. An upload owns the status line, so
+          // do not steal it back while one is running.
+          if (!mediaPhase) await this.api.request(token,'sendChatAction',{chat_id:ownerUserId,action:'typing'},signal).catch(()=>{})
           const wait = Math.min(gap, Math.max(0, deadline - Date.now()))
           if (wait > 0) await pause(signal, wait)
         }
@@ -213,9 +224,8 @@ export class TelegramAdapter implements ChannelAdapter {
         const timing: LogFields = {}
         return this.deliver('voice', () => {
           const combined = cancellation ? AbortSignal.any([signal,cancellation]) : signal
-          const announced = Date.now()
-          return withMediaPhase('upload_voice', combined, async () => {
-            timing.actionMs = Date.now() - announced
+          return withMediaPhase('upload_voice', combined, async announceMs => {
+            timing.actionMs = announceMs
             const started = Date.now()
             try { return await this.api.voice(token,ownerUserId,media,combined) }
             finally { timing.uploadMs = Date.now() - started }
@@ -228,7 +238,7 @@ export class TelegramAdapter implements ChannelAdapter {
           while (!combined.aborted) {
             // An upload owns the status line while it runs; typing resumes after.
             if (!mediaPhase) await this.api.request(token,'sendChatAction',{chat_id:ownerUserId,action:'typing'},combined).catch(()=>{})
-            await pause(combined,4000)
+            await pause(combined,CHAT_ACTION_HEARTBEAT_MS)
           }
         })().catch(()=>{})
         try { return await callback() } finally { typing.abort(); await work }
