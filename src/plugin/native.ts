@@ -311,7 +311,13 @@ export class DshNativeHost implements NativeHost {
         })
         try {
           if (!isLive()) throw new Error('Channel session is no longer live')
-          const message = freezeMessage({ id: MessageId(id), role: 'user', content: [{ type: 'text', text }], source: { kind: 'dsh-channels' } })
+          // Relay envelope: the model must know this input crossed a channel,
+          // and which one. `<<<`/`>>>` never appear in ordinary chat, so a
+          // message that itself contains quotes stays unambiguous.
+          const relayed = this.channelKind && text
+            ? `message relayed by plugin 'dsh-channels' from channel '${this.channelKind}'\n<<<\n${text}\n>>>`
+            : text
+          const message = freezeMessage({ id: MessageId(id), role: 'user', content: [{ type: 'text', text: relayed }], source: { kind: 'dsh-channels' } })
           // No await between status and native admission. DSH resolves closing/abort races.
           const ownsTurn = [...pending].some(([inputId,input]) => input.turn !== undefined && !input.suppressed && !input.controller.signal.aborted && leaders.get(input.turn) === inputId)
           if (agent.status === 'running' && ownsTurn) agent.steer(message)

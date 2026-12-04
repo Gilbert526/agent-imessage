@@ -56,7 +56,7 @@ polled = true; return [
     fiber = await ctx.plugin(plugin, config)
     await vi.waitFor(() => expect(request.mock.calls.some(c => c[1] === 'sendMessage' && (c[2] as any).text === 'offline synthetic reply')).toBe(true))
     expect(agent.followup).toHaveBeenCalledTimes(1)
-    expect(agent.followup.mock.calls[0]![0].content[0].text).toBe('synthetic task')
+    expect(agent.followup.mock.calls[0]![0].content[0].text).toBe("message relayed by plugin 'dsh-channels' from channel 'telegram'\n<<<\nsynthetic task\n>>>")
     await fiber.dispose()
     // Close/reopen storage itself to verify disk durability, rather than an in-memory snapshot.
     await domain.dispose(); await json.dispose()

@@ -5,7 +5,7 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { DshNativeHost, resultFromEvents } from '../src/plugin/native.js'
 
 function deferred<T>() { let resolve!: (value: T) => void; const promise = new Promise<T>(r => { resolve = r }); return { promise, resolve } }
-function runtime() {
+function runtime(channelKind?: string) {
   const handlers = new Map<string, Set<(...args: any[]) => void>>()
   const emit = (event: string, ...args: any[]) => { for (const fn of handlers.get(event) ?? []) fn(...args) }
   const id = SessionId('channels-binding-synthetic')
@@ -21,7 +21,7 @@ on: (event: string, fn: (...args: any[]) => void) => { if (!handlers.has(event))
     sessionPersistence: { stat: vi.fn(async () => ({ header: { cwd: '/tmp', agentPreset: 'synthetic-preset' } })), open: vi.fn(async () => ({ read: async () => ({ events: [] }), close: vi.fn(async () => { }) })) },
   } as unknown as Context
   agent.ctx = ctx
-  return { ctx, agent, emit, flush, dispose, handlers, host: new DshNativeHost(ctx, '/tmp', 'workspace-write', 'binding') }
+  return { ctx, agent, emit, flush, dispose, handlers, host: new DshNativeHost(ctx, '/tmp', 'workspace-write', 'binding', undefined, undefined, channelKind) }
 }
 it('uses real DSH Session records for rejected claim and native interrupted-turn repair', () => {
   const session = Session.create(SessionId('synthetic')), input = createUserMessage({ content: [{ type: 'text', text: 'synthetic' }], source: { kind: 'user' } })
@@ -51,6 +51,24 @@ it('subscribes before followup, matches exact agent/input/turn, awaits terminal 
   terminalFlush.resolve(true); expect(await operation.result).toEqual({ text: 'answer', reason: 'completed' })
   await session.close(); expect(f.dispose).toHaveBeenCalledTimes(1)
   expect([...f.handlers.values()].every(set => set.size === 0)).toBe(true)
+})
+it('wraps channel input in a relay envelope naming the channel kind', async () => {
+  const f = runtime('telegram'), session = await f.host.open()
+  let input: any
+  f.agent.followup.mockImplementation(value => { input = value; f.emit('agent/inbox/claimed', { agent: f.agent, message: value, turn: 7 }) })
+  const operation = session.submit('relayed-input', '下午三点出发', () => {})
+  await operation.admitted
+  expect(input.content).toEqual([{ type: 'text', text: "message relayed by plugin 'dsh-channels' from channel 'telegram'\n<<<\n下午三点出发\n>>>" }])
+  await session.close()
+})
+it('leaves desktop input unwrapped when no channel kind is configured', async () => {
+  const f = runtime(), session = await f.host.open()
+  let input: any
+  f.agent.followup.mockImplementation(value => { input = value; f.emit('agent/inbox/claimed', { agent: f.agent, message: value, turn: 7 }) })
+  const operation = session.submit('plain-input', 'hello', () => {})
+  await operation.admitted
+  expect(input.content).toEqual([{ type: 'text', text: 'hello' }])
+  await session.close()
 })
 it('resume clears quarantined native inbox before new input, flushes it, preserves native policy', async () => {
   const f = runtime(), session = await f.host.open('channels-binding-synthetic')
