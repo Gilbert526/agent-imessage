@@ -24,6 +24,7 @@ import {registerQQPresented} from './qqbot-presented.js'
 import {QQCommands} from './qqbot-commands.js'
 import type {AgentGroup} from '../shared/agents.js'
 import { sanitizeDetail, withDeadline, type ChannelLog } from '../shared/log.js'
+import { ensureVoiceInbox } from './voice-inbox.js'
 
 export const name = 'dsh-channels'
 export const inject = ['agents', 'llm', 'sessions', 'sessionPersistence', 'agentPresets', 'agentDefaultModel', 'permissionPresets', 'credentials', 'storageDomain', 'tools']
@@ -64,6 +65,10 @@ export async function apply(ctx: Context, config: Config | { bindings: Volatile<
     try { cwd = await wait(realpath(raw.cwd)) }
     catch (error) { if (signal.aborted) throw error; throw new BindingActivationError('workspace-missing', 'Channel workspace is not an existing directory', { cause: error }) }
     const binding = { ...raw, cwd }
+    // The plugin owns <workspace>/voices: Telegram voice notes dropped there are
+    // delivered without a per-send approval. Creation failure only means the
+    // approval gate stays closed, so it never blocks activation.
+    if (binding.channel.kind === 'telegram' && !await ensureVoiceInbox(cwd)) report('voice-inbox-unavailable')
     ensureActive()
     try { ctx.permissionPresets.resolve(binding.permissionPreset) }
     catch (error) { throw new BindingActivationError('preset-missing', 'Permission preset is not configured in the host', { cause: error }) }

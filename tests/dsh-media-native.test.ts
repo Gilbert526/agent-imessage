@@ -1,4 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import Tools from '@deepseek-ai/dsh-tools'
@@ -7,15 +10,15 @@ import { DshNativeHost } from '../src/plugin/native.js'
 
 const cleanup: Array<() => Promise<void>> = []
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close() })
-async function fixture({ presetFs = true, agentFs = false, channelKind = 'imessage' } = {}) {
-  const ctx = new Context(), agentCtx = new Context(), session = Session.create(SessionId('channels-binding-test'),[],{...Session.create(SessionId('channels-binding-test')).header,cwd:'/workspace'})
+async function fixture({ presetFs = true, agentFs = false, channelKind = 'imessage', cwd = '/workspace' } = {}) {
+  const ctx = new Context(), agentCtx = new Context(), session = Session.create(SessionId('channels-binding-test'),[],{...Session.create(SessionId('channels-binding-test')).header,cwd})
   let live: any, decision = 'allowed-once'
   const agent = { id: session.id, session, ctx: agentCtx, inbox: { clear: vi.fn(), remove: vi.fn(() => false) }, cancel: vi.fn(), followup: vi.fn((input: any) => {
     session.append('turn/start', { turn: 1 }); session.append('user/message',input,{surfaceOp:'append'}); agentCtx.emit('agent/inbox/claimed', { agent, message: input, turn: 1 } as never)
   }) }
   live = agent
   const read = vi.fn(async () => Buffer.from('test'))
-  const reader = { resolve: vi.fn(async (path: string) => ({ targetKey: path, displayPath: path.startsWith('/') ? path : `/workspace/${path}` })), processPath: (target: { displayPath: string }) => target.displayPath, contains: () => true, stat: async () => ({ type: 'file', size: 4 }), readBytes: read }
+  const reader = { resolve: vi.fn(async (input: string) => ({ targetKey: input, displayPath: input.startsWith('/') || /^[A-Za-z]:[\\/]/.test(input) ? input : `${cwd}/${input}` })), processPath: (target: { displayPath: string }) => target.displayPath, contains: () => true, stat: async () => ({ type: 'file', size: 4 }), readBytes: read }
   const agentRead = vi.fn(async () => Buffer.from('test'))
   const agentReader = { ...reader, contains: vi.fn(() => true), readBytes: agentRead }
   const request = vi.fn(async () => decision), flush = vi.fn(async () => true)
@@ -30,7 +33,7 @@ async function fixture({ presetFs = true, agentFs = false, channelKind = 'imessa
     c.provide('systemPrompt', { tools: () => () => {} })
   })
   const services = await provide(ctx), agentServices = await provide(agentCtx), tools = await agentCtx.plugin(Tools)
-  const native = await new DshNativeHost(ctx, '/workspace', 'workspace-write', 'binding', undefined, undefined, channelKind).open()
+  const native = await new DshNativeHost(ctx, cwd, 'workspace-write', 'binding', undefined, undefined, channelKind).open()
   const send = vi.fn(async (): Promise<{ delivery: 'sent'; name: string; bytes: number; mode: 'image' | 'voice' }> => ({ delivery: 'sent', name: 'test.png', bytes: 4, mode: 'image' }))
   const notice=vi.fn(async()=>{})
   if(channelKind==='qqbot'){
@@ -77,7 +80,9 @@ it('does not report a conversion failure for a native Telegram voice that was se
   const f = await fixture({ presetFs: false, agentFs: true, channelKind: 'telegram' })
   f.send.mockResolvedValueOnce({ delivery: 'sent', name: 'sample.mp3', bytes: 4, mode: 'voice' })
   const result = await f.call({}, { path: 'sample.mp3', kind: 'voice' })
-  expect(result).toEqual({ delivery: 'sent', name: 'sample.mp3', bytes: 4, mode: 'voice' })
+  expect(result).toMatchObject({ delivery: 'sent', name: 'sample.mp3', bytes: 4, mode: 'voice' })
+  // Only the inbox nudge, never a conversion-failure note.
+  expect(result.reason).toBe('Chat voice notes go in the workspace voices/ folder; files there need no approval.')
 })
 
 it('preserves the isolated preset filesystem and does not retry its denial', async () => {
@@ -88,8 +93,7 @@ it('preserves the isolated preset filesystem and does not retry its denial', asy
   expect(f.send).not.toHaveBeenCalled()
 })
 
-it('refuses foreign agent identity, cancelled calls, ended or host-owned turns', async () => {
-  const f = await fixture()
+it('refuses foreign agent identity, cancelled calls, ended or host-owned turns', async () => {  const f = await fixture()
   await expect(f.call({ agent: { ...f.agent } })).rejects.toThrow('channel-owned')
   await expect(f.call({ signal: AbortSignal.abort() })).rejects.toThrow()
   f.session.append('turn/end', { turn: 1, reason: { kind: 'completed' } }); f.session.append('turn/start', { turn: 2 })
@@ -118,4 +122,53 @@ it('automatically offers native present files through the existing approval, fil
   await f.agentCtx.waterfall('tools/post-execute',{...exec,callId:'denied-present'},result,next)
   expect(f.read).toHaveBeenCalledOnce();expect(f.send).toHaveBeenCalledOnce()
   await vi.waitFor(()=>expect(f.notice).toHaveBeenCalledWith(expect.stringContaining('未获批准')))
+})
+
+async function voiceWorkspace() {
+  const root = await mkdtemp(path.join(tmpdir(), 'dsh-channels-voices-'))
+  cleanup.push(async () => { await rm(root, { recursive: true, force: true }) })
+  return root
+}
+
+it('sends a Telegram voice note from the workspace voices folder without asking', async () => {
+  const root = await voiceWorkspace()
+  await mkdir(path.join(root, 'voices'))
+  await writeFile(path.join(root, 'voices', 'note.ogg'), 'test')
+  const f = await fixture({ presetFs: false, agentFs: true, channelKind: 'telegram', cwd: root })
+  f.send.mockResolvedValueOnce({ delivery: 'sent', name: 'note.ogg', bytes: 4, mode: 'voice' })
+  const result = await f.call({}, { path: 'voices/note.ogg', kind: 'voice' })
+  expect(f.request).not.toHaveBeenCalled()
+  expect(f.send).toHaveBeenCalledOnce()
+  expect(result).toMatchObject({ delivery: 'sent', mode: 'voice' })
+  expect(result).not.toHaveProperty('reason')
+})
+
+it('still asks for Telegram voice notes outside the voices folder and points at the free path', async () => {
+  const root = await voiceWorkspace()
+  await writeFile(path.join(root, 'note.ogg'), 'test')
+  const f = await fixture({ presetFs: false, agentFs: true, channelKind: 'telegram', cwd: root })
+  f.send.mockResolvedValueOnce({ delivery: 'sent', name: 'note.ogg', bytes: 4, mode: 'voice' })
+  const result = await f.call({}, { path: 'note.ogg', kind: 'voice' })
+  expect(f.request).toHaveBeenCalledOnce()
+  expect(f.send).toHaveBeenCalledOnce()
+  expect(result).toMatchObject({ reason: expect.stringContaining('Chat voice notes go in the workspace voices/') })
+})
+
+it('carries the voices hint when a Telegram voice outside the inbox is rejected', async () => {
+  const root = await voiceWorkspace()
+  await writeFile(path.join(root, 'note.ogg'), 'test')
+  const f = await fixture({ presetFs: false, agentFs: true, channelKind: 'telegram', cwd: root })
+  f.setDecision('rejected')
+  await expect(f.call({}, { path: 'note.ogg', kind: 'voice' })).rejects.toThrow('Chat voice notes go in the workspace voices/')
+  expect(f.send).not.toHaveBeenCalled()
+})
+
+it('does not skip approval for a voices file on a non-Telegram channel', async () => {
+  const root = await voiceWorkspace()
+  await mkdir(path.join(root, 'voices'))
+  await writeFile(path.join(root, 'voices', 'note.ogg'), 'test')
+  const f = await fixture({ presetFs: false, agentFs: true, channelKind: 'imessage', cwd: root })
+  f.send.mockResolvedValueOnce({ delivery: 'sent', name: 'note.ogg', bytes: 4, mode: 'voice' })
+  await f.call({}, { path: 'voices/note.ogg', kind: 'voice' })
+  expect(f.request).toHaveBeenCalledOnce()
 })

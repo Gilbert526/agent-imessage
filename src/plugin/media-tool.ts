@@ -24,7 +24,7 @@ const mediaArgs = z.object({
 export function channelMediaTool(send: (args: ChannelMediaArgs, exec: ToolRunContext) => Promise<MediaSendResult>) {
   return defineTool({
     name: 'channel_send_media',
-    description: 'Send an existing workspace-local file to the current channel owner. This uploads the file externally. Voice may fall back to an audio file; no speech synthesis. If delivery is uncertain, do not automatically retry.',
+    description: 'Send an existing workspace-local file to the current channel owner. This uploads the file externally. Voice may fall back to an audio file; no speech synthesis. Telegram voice notes in the workspace "voices" folder need no approval; other uploads may ask the owner. If delivery is uncertain, do not automatically retry.',
     parameters: {
       path: { type: 'string', required: true, description: 'Existing local file within the session workspace, at most 20 MiB.' },
       kind: { type: 'string', enum: ['image', 'file', 'voice'], required: true, description: 'Send as an image, a file, or existing audio as voice.' },
