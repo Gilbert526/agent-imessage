@@ -70,6 +70,32 @@ it('leaves desktop input unwrapped when no channel kind is configured', async ()
   expect(input.content).toEqual([{ type: 'text', text: 'hello' }])
   await session.close()
 })
+it('delivers a tool-calling step before turn end and keeps it out of the final reply', async () => {
+  const f = runtime('telegram'), session = await f.host.open()
+  const relay = vi.fn(async () => {})
+  f.agent.followup.mockImplementation(value => { f.emit('agent/inbox/claimed', { agent: f.agent, message: value, turn: 7 }) })
+  const operation = session.submit('relayed', '拍张照片', () => {}, undefined, undefined, undefined, undefined, relay)
+  await operation.admitted
+  f.emit('session/event', f.agent.session, { type: 'assistant/message', data: { turn: 7, message: { content: [
+    { type: 'text', text: '我先去看看镜头' }, { type: 'tool-call', name: 'channel_send_media', arguments: '{}' },
+  ] } } })
+  f.emit('session/event', f.agent.session, { type: 'assistant/message', data: { turn: 7, message: { content: [{ type: 'text', text: '拍好了' }] } } })
+  f.emit('session/event', f.agent.session, { type: 'turn/end', data: { turn: 7, reason: { kind: 'completed' } } })
+  expect(relay).toHaveBeenCalledWith('我先去看看镜头')
+  expect(await operation.result).toMatchObject({ text: '拍好了', reason: 'completed' })
+})
+it('marks a turn whose whole reply was relayed mid-turn as already sent', async () => {
+  const f = runtime('telegram'), session = await f.host.open()
+  const relay = vi.fn(async () => {})
+  f.agent.followup.mockImplementation(value => { f.emit('agent/inbox/claimed', { agent: f.agent, message: value, turn: 7 }) })
+  const operation = session.submit('relayed-only', '做点事', () => {}, undefined, undefined, undefined, undefined, relay)
+  await operation.admitted
+  f.emit('session/event', f.agent.session, { type: 'assistant/message', data: { turn: 7, message: { content: [
+    { type: 'text', text: '做完了' }, { type: 'tool-call', name: 'x', arguments: '{}' },
+  ] } } })
+  f.emit('session/event', f.agent.session, { type: 'turn/end', data: { turn: 7, reason: { kind: 'completed' } } })
+  expect(await operation.result).toMatchObject({ text: '', reason: 'completed', alreadySent: true })
+})
 it('resume clears quarantined native inbox before new input, flushes it, preserves native policy', async () => {
   const f = runtime(), session = await f.host.open('channels-binding-synthetic')
   expect(f.agent.inbox.clear).toHaveBeenCalledTimes(1)

@@ -9,11 +9,11 @@ import type { ApprovalInteraction, InteractionHandlers } from './interaction-typ
 import type { ChannelMessage } from '../channels/types.js'
 import type { MediaHandler, MediaInteraction, MediaDeliveryResult, StoredMediaReceipt } from './media-delivery.js'
 
-export interface NativeResult { text: string; reason: string; suppressed?: boolean | undefined }
+export interface NativeResult { text: string; reason: string; suppressed?: boolean | undefined; alreadySent?: boolean | undefined }
 export interface NativeSession {
   readonly id: string
   isLive?(): boolean
-  submit(id: string, text: string, progress: () => void, interactions?: InteractionHandlers, media?: MediaHandler, stream?: (text:string)=>void, notice?: (text:string)=>Promise<void>): { admitted: Promise<void>; result: Promise<NativeResult> }
+  submit(id: string, text: string, progress: () => void, interactions?: InteractionHandlers, media?: MediaHandler, stream?: (text:string)=>void, notice?: (text:string)=>Promise<void>, relay?: (text:string)=>Promise<void>): { admitted: Promise<void>; result: Promise<NativeResult> }
   cancel(): void
   close(): Promise<void>
 }
@@ -201,7 +201,8 @@ export class ChannelBridge {
           ? { admitted: Promise.resolve(), result: Promise.resolve({ text: '已取消。', reason: 'interrupted' }) }
           : session.submit(receipt.inputId, message.text, () => {}, {
             question:request => this.interactions.question({...request,current:()=>request.current() && generation===this.generation && this.session===session && !this.closed},message),
-          }, request => this.sendMedia(receipt.id, session, generation, message, request), stream, notice)
+          }, request => this.sendMedia(receipt.id, session, generation, message, request), stream, notice,
+            message.relayText ? text => message.relayText!(text) : undefined)
         this.executing.add(receipt.id)
         const job = this.execute(operation.result, receipt, message, async()=>{await streamChain;return streamed})
         this.work.add(job)
@@ -274,6 +275,11 @@ export class ChannelBridge {
   }
   private async deliver(receipt: Receipt, message: ChannelMessage): Promise<void> {
     if (!receipt.result || this.closed || !this.connected || this.delivering.has(receipt.id)) return
+    // Every segment of this turn already went out while it was running.
+    if (receipt.result.alreadySent && !receipt.result.text.trim()) {
+      await this.serial(() => this.replace({ ...receipt, delivery: 'sent' }))
+      return
+    }
     this.delivering.add(receipt.id)
     try {
       const claimed = await this.serial(async () => {

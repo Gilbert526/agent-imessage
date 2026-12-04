@@ -14,6 +14,8 @@ export interface ChannelMessage {
   acknowledgeDecision?(accepted:boolean):Promise<void>
   progressText?(fullText: string): Promise<void>
   completeText?(fullText: string): Promise<void>
+  /** Deliver one finished assistant segment while its turn is still running. */
+  relayText?(text: string): Promise<void>
   origin?: 'desktop'
   /** Durable provider message id. */
   id: string

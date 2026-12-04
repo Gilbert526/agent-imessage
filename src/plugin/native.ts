@@ -33,6 +33,16 @@ declare module '@deepseek-ai/dsh-llm' {
 export function textOf(content: readonly unknown[]): string {
   return content.flatMap(block => block && typeof block === 'object' && 'type' in block && block.type === 'text' && 'text' in block && typeof block.text === 'string' ? [block.text] : []).join('')
 }
+/** A step that still carries a tool call is the model speaking before it acts. */
+export function hasToolCall(content: readonly unknown[]): boolean {
+  return content.some(block => block && typeof block === 'object' && 'type' in block && block.type === 'tool-call')
+}
+/** Drop segments already delivered mid-turn; an empty remainder needs no final send. */
+export function withoutRelayed(input: { relayed: string }, result: NativeResult): NativeResult {
+  if (!input.relayed || !result.text.startsWith(input.relayed)) return result
+  const text = result.text.slice(input.relayed.length)
+  return text ? { ...result, text } : { ...result, text, alreadySent: true }
+}
 /** Fold native log boundaries, including claimed input rejected before user/message. */
 export function resultFromEvents(events: readonly SessionEvent[], inputId: string): NativeResult | undefined {
   let currentTurn: number | undefined, ownedTurn: number | undefined
@@ -170,7 +180,7 @@ export class DshNativeHost implements NativeHost {
     const scoped = agent.ctx
     let closing=false
     const finishing=new Set<Promise<void>>()
-    type PendingInput = { turn?: number; suppressed?: boolean; text: string; resolve: (value: NativeResult) => void; progress: () => void; controller:AbortController; interactions?:InteractionHandlers | undefined; media?:MediaHandler | undefined; stream?:((text:string)=>void)|undefined; notice?:((text:string)=>Promise<void>)|undefined; streamedText?:string; watchdog?:ReturnType<typeof setTimeout>|undefined }
+    type PendingInput = { turn?: number; suppressed?: boolean; text: string; relayed: string; resolve: (value: NativeResult) => void; progress: () => void; controller:AbortController; interactions?:InteractionHandlers | undefined; media?:MediaHandler | undefined; stream?:((text:string)=>void)|undefined; notice?:((text:string)=>Promise<void>)|undefined; relay?:((text:string)=>Promise<void>)|undefined; streamedText?:string; watchdog?:ReturnType<typeof setTimeout>|undefined }
     const pending = new Map<string, PendingInput>()
     const stopWatchdog = (input: PendingInput) => {
       if (input.watchdog !== undefined) clearTimeout(input.watchdog)
@@ -201,7 +211,7 @@ export class DshNativeHost implements NativeHost {
       if(closing){input.controller.abort();return}
       input.controller.abort()
       pending.delete(id)
-      const normalize = (value: NativeResult): NativeResult => input.suppressed ? {text:'',reason:value.reason,suppressed:true} : value
+      const normalize = (value: NativeResult): NativeResult => input.suppressed ? {text:'',reason:value.reason,suppressed:true} : withoutRelayed(input, value)
       // Turn completion is not a durability barrier. No reply before flush.
       const completion=this.flush(agent).then(() => input.resolve(normalize(result)), () => input.resolve(normalize({ text: 'DSH 日志落盘未确认；请检查本机会话。', reason: 'uncertain' })))
       finishing.add(completion)
@@ -211,7 +221,16 @@ export class DshNativeHost implements NativeHost {
       if (session !== agent.session) return
       for (const [id, input] of pending) {
         if (input.turn === undefined) continue
-        if (event.type === 'assistant/message' && event.data.turn === input.turn) input.text += textOf(event.data.message.content)
+        if (event.type === 'assistant/message' && event.data.turn === input.turn) {
+          const content = event.data.message.content, text = textOf(content)
+          input.text += text
+          // A step with a tool call attached keeps going after this sentence, so
+          // deliver it now: waiting for turn end reverses the spoken order.
+          if (input.relay && text.trim() && hasToolCall(content)) {
+            input.relayed += text
+            void input.relay(text).catch(() => {})
+          }
+        }
         if (event.type === 'step/start' && event.data.turn === input.turn) input.progress()
         if (event.type === 'turn/end' && event.data.turn === input.turn) finish(id, input.suppressed ? { text: '', reason: reasonText(event.data.reason), suppressed: true } : { text: input.text, reason: reasonText(event.data.reason) })
       }
@@ -293,11 +312,11 @@ export class DshNativeHost implements NativeHost {
     return {
       id: agent.id,
       isLive,
-      submit: (id, text, progress, interactions, media, stream, notice) => {
+      submit: (id, text, progress, interactions, media, stream, notice, relay) => {
         let rejectResult!: (reason: unknown) => void
         const result = new Promise<NativeResult>((resolve, reject) => {
           rejectResult = reject
-          const entry: PendingInput={ text: '', resolve, progress, interactions, media, stream, notice, controller: new AbortController(), watchdog: undefined as ReturnType<typeof setTimeout>|undefined }
+          const entry: PendingInput={ text: '', relayed: '', resolve, progress, interactions, media, stream, notice, relay, controller: new AbortController(), watchdog: undefined as ReturnType<typeof setTimeout>|undefined }
           pending.set(id, entry)
           // A Host that neither claims nor discards an admitted input must not pin the binding forever.
           entry.watchdog = setTimeout(() => {

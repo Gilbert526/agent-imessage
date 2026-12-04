@@ -131,28 +131,31 @@ export class TelegramAdapter implements ChannelAdapter {
   }
   private message(id: string, text: string, signal: AbortSignal): ChannelMessage {
     const {token,ownerUserId} = this.credential
+    // One text delivery shared by the final reply and mid-turn segments.
+    const sendText = async (value: string) => {
+      const parts = splitTelegramLines(value)
+      return this.deliver('text', async () => {
+        const gaps = planLineGaps(parts)
+        // Whole-burst deadline: the chat-action round trips count too, so the
+        // delivery stays inside the 30s bound even on a slow proxy.
+        const deadline = Date.now() + LINE_PAUSE_BUDGET_MS
+        for (const [index, part] of parts.entries()) {
+          await this.api.request(token,'sendMessage',{chat_id:ownerUserId,text:part},signal)
+          const gap = gaps[index]
+          if (gap === undefined) break
+          // A delivered message clears the client's typing state, so re-arm it
+          // and wait for it to land before the pause starts. Fire-and-forget put
+          // the request in flight past the next bubble, so the indicator only
+          // showed up after the last line.
+          await this.api.request(token,'sendChatAction',{chat_id:ownerUserId,action:'typing'},signal).catch(()=>{})
+          const wait = Math.min(gap, Math.max(0, deadline - Date.now()))
+          if (wait > 0) await pause(signal, wait)
+        }
+      }, { parts: parts.length })
+    }
     return {id,text,nativeVoice:true,supportsNativeVoice:supportsTelegramVoice,
-      send: async value => {
-        const parts = splitTelegramLines(value)
-        return this.deliver('text', async () => {
-          const gaps = planLineGaps(parts)
-          // Whole-burst deadline: the chat-action round trips count too, so the
-          // delivery stays inside the 30s bound even on a slow proxy.
-          const deadline = Date.now() + LINE_PAUSE_BUDGET_MS
-          for (const [index, part] of parts.entries()) {
-            await this.api.request(token,'sendMessage',{chat_id:ownerUserId,text:part},signal)
-            const gap = gaps[index]
-            if (gap === undefined) break
-            // A delivered message clears the client's typing state, so re-arm it
-            // and wait for it to land before the pause starts. Fire-and-forget put
-            // the request in flight past the next bubble, so the indicator only
-            // showed up after the last line.
-            await this.api.request(token,'sendChatAction',{chat_id:ownerUserId,action:'typing'},signal).catch(()=>{})
-            const wait = Math.min(gap, Math.max(0, deadline - Date.now()))
-            if (wait > 0) await pause(signal, wait)
-          }
-        }, { parts: parts.length })
-      },
+      send: value => sendText(value),
+      relayText: value => sendText(value),
       sendApproval: (value, approvalToken, cancellation) => this.deliver('approval', async () => {
         const combined = AbortSignal.any([signal, cancellation])
         const parts = splitTelegramText(value, 4096 - APPROVAL_STATUS_RESERVE)

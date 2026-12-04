@@ -34,6 +34,15 @@ it('durably admits without blocking cancellation; reports progress/result once, 
   expect(restarted.session.submit).not.toHaveBeenCalled()
   await f.bridge.close(); await restarted.bridge.close()
 })
+it('treats a turn relayed entirely mid-turn as sent without a second send', async () => {
+  const f = fixture(), m = message('1')
+  await f.bridge.receive(m)
+  f.runs[0]!.result.resolve({ text: '', reason: 'completed', alreadySent: true })
+  await f.bridge.drain()
+  expect(m.send).not.toHaveBeenCalled()
+  expect(f.store.read().receipts[0]!.delivery).toBe('sent')
+  await f.bridge.close()
+})
 it('waits for native inbox durability before channel admission returns', async () => {
   const f = fixture(), admission = deferred<void>(); let accepted = false
   vi.mocked(f.session.submit).mockImplementation(() => ({ admitted: admission.promise, result: Promise.resolve({ text: 'ok', reason: 'completed' }) }))

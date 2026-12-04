@@ -66,6 +66,14 @@ it('falls back to the 4096-character chunker for one oversized line', () => {
   expect(parts).toHaveLength(2)
   expect(parts.join('')).toBe('x'.repeat(5000))
 })
+it('relays a mid-turn segment through the same line splitter', async () => {
+  vi.spyOn(Math,'random').mockReturnValue(0.5)
+  const { adapter, messages, request } = setup([inbound(1)])
+  await adapter.start(); await expect.poll(()=>messages.length).toBe(1)
+  await messages[0]!.relayText!('我先去看看镜头\n马上回来')
+  const sent = request.mock.calls.filter(c=>c[1]==='sendMessage').map(c=>(c[2] as {text:string}).text)
+  expect(sent).toEqual(['我先去看看镜头','马上回来'])
+})
 it('paces lines at 600 chars/min under ten characters and 1800 above thirty', () => {
   vi.spyOn(Math,'random').mockReturnValue(0.5) // jitter factor is exactly 1.0
   const gap = (length: number) => planLineGaps(['head','x'.repeat(length)])[0]
