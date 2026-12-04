@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, stat, realpath } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { TelegramApi, TelegramError, supportsTelegramVoice } from '../src/channels/telegram-api.js'
-import { TelegramAdapter, splitTelegramLines, splitTelegramText, MAX_LINE_PARTS } from '../src/channels/telegram.js'
+import { TelegramAdapter, planLineGaps, splitTelegramLines, splitTelegramText, MAX_LINE_PARTS } from '../src/channels/telegram.js'
 import type { ChannelMessage } from '../src/channels/types.js'
 import type { RouteState } from '../src/channels/state.js'
 import { opusFixture } from './voice-fixture.js'
@@ -62,6 +62,23 @@ it('falls back to the 4096-character chunker for one oversized line', () => {
   const parts = splitTelegramLines('x'.repeat(5000))
   expect(parts).toHaveLength(2)
   expect(parts.join('')).toBe('x'.repeat(5000))
+})
+it('paces lines at 600 chars/min under ten characters and 1800 above thirty', () => {
+  vi.spyOn(Math,'random').mockReturnValue(0.5) // jitter factor is exactly 1.0
+  const gap = (length: number) => planLineGaps(['head','x'.repeat(length)])[0]
+  expect(gap(5)).toBe(500)
+  expect(gap(10)).toBe(1000)
+  expect(gap(20)).toBe(1000) // the shared second keeps the curve monotonic
+  expect(gap(30)).toBe(1000)
+  expect(gap(40)).toBe(1320)
+  expect(gap(60)).toBe(1980)
+})
+it('normalizes an over-budget batch under the delivery window', () => {
+  vi.spyOn(Math,'random').mockReturnValue(0.5)
+  const gaps = planLineGaps(Array.from({length: 12},()=>'x'.repeat(200)))
+  expect(gaps).toHaveLength(11)
+  expect(gaps.reduce((sum,gap)=>sum+gap,0)).toBeLessThanOrEqual(18_000)
+  expect(gaps.every(gap=>gap>=150)).toBe(true)
 })
 it('renders approval buttons and accepts callbacks only from the owner on the bot’s private message', async () => {  const token = 'a-12345678-abcd-4123-9123-123456789abc'
   const click = (update_id: number, fromId = 456, chatType = 'private', authorId = 123, data = `dsh:approve:${token}`) => ({

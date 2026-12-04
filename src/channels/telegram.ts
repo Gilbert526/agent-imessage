@@ -18,8 +18,22 @@ export function splitTelegramText(text: string, limit = 4096): string[] {
 
 /** Upper bound on humanized line splitting; a longer wall of lines stays one reply. */
 export const MAX_LINE_PARTS = 12
+/**
+ * Short lines read as a leisurely 600 chars/min, but never wait longer than a
+ * second: at 100ms/char the cap lands on the 10-character point.
+ */
+const SHORT_LINE_MS_PER_CHAR = 100
+const SHORT_LINE_CAP_MS = 1000
+/**
+ * From the 30-character point the faster 1800 chars/min curve (33ms/char)
+ * overtakes the cap, so 10-30 characters all wait the same second instead of
+ * getting shorter as the line grows.
+ */
+const FAST_LINE_MS_PER_CHAR = 33
 /** Total typing-style gaps one delivery may spend; bridge.deliver is bounded at 30s. */
-const LINE_PAUSE_BUDGET_MS = 20_000
+const LINE_PAUSE_BUDGET_MS = 18_000
+/** Normalization never squeezes a bubble below a visible beat. */
+const MIN_LINE_PAUSE_MS = 150
 
 /**
  * One chat message per non-empty line, so a reply arrives as a short burst of
@@ -34,9 +48,20 @@ export function splitTelegramLines(text: string, limit = 4096, maxParts = MAX_LI
   return lines.flatMap(line => line.length > limit ? splitTelegramText(line, limit) : line)
 }
 
-/** Typing-style gap before a part: longer next text reads as longer typing, plus jitter. */
+/** Typing-style gap before one part; ±5% jitter keeps an even pace readable. */
 function lineGap(next: string): number {
-  return 350 + Math.min(1800, next.length * 15) + Math.random() * 300
+  const slow = Math.min(next.length * SHORT_LINE_MS_PER_CHAR, SHORT_LINE_CAP_MS)
+  const fast = next.length * FAST_LINE_MS_PER_CHAR
+  return Math.round(Math.max(slow, fast) * (0.95 + Math.random() * 0.1))
+}
+
+/** Gaps before parts[1..], scaled down together when the batch exceeds the budget. */
+export function planLineGaps(parts: readonly string[]): number[] {
+  const gaps = parts.slice(1).map(lineGap)
+  const total = gaps.reduce((sum, gap) => sum + gap, 0)
+  if (total <= LINE_PAUSE_BUDGET_MS) return gaps
+  const scale = LINE_PAUSE_BUDGET_MS / total
+  return gaps.map(gap => Math.max(MIN_LINE_PAUSE_MS, Math.round(gap * scale)))
 }
 const approvalCallback = /^dsh:(approve|deny):(a-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/
 
@@ -81,17 +106,16 @@ export class TelegramAdapter implements ChannelAdapter {
     return {id,text,nativeVoice:true,supportsNativeVoice:supportsTelegramVoice,
       send: async value => {
         const parts = splitTelegramLines(value)
-        let paused = 0
+        const gaps = planLineGaps(parts)
         for (const [index, part] of parts.entries()) {
           await this.api.request(token,'sendMessage',{chat_id:ownerUserId,text:part},signal)
-          const next = parts[index + 1]
-          if (next === undefined) break
+          const gap = gaps[index]
+          if (gap === undefined) break
           // A delivered message clears the client's typing state, so re-arm it
           // immediately: the gap then reads as "still typing" until the next
           // bubble lands, whatever that gap works out to.
           void this.api.request(token,'sendChatAction',{chat_id:ownerUserId,action:'typing'},signal).catch(()=>{})
-          const gap = Math.min(lineGap(next), Math.max(0, LINE_PAUSE_BUDGET_MS - paused))
-          if (gap > 0) { await pause(signal, gap); paused += gap }
+          if (gap > 0) await pause(signal, gap)
         }
       },
       sendApproval: async (value, approvalToken, cancellation) => {
