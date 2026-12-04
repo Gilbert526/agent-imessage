@@ -13,7 +13,7 @@ async function fixture(initial?: BindingState) {
   const host = { open: async () => session, inspect: vi.fn(async () => ({ text: 'recovered', reason: 'interrupted' })) }
   const store = { read: () => state, write: vi.fn(async (value: BindingState) => { state = structuredClone(value) }) }
   const message: ChannelMessage = { id: 'external', text: 'send file', nativeVoice: false, responding: fn => fn(), send: vi.fn(async () => {}), sendFile: vi.fn(async () => {}), sendImage: vi.fn(async () => {}), sendVoice: vi.fn(async () => {}) }
-  const bridge = new ChannelBridge(host, store)
+  const bridge = new ChannelBridge(host, store, undefined, undefined, undefined, 40)
   await bridge.receive(message)
   const request = (kind: MediaInteraction['kind'] = 'file', callId = 'call'): MediaInteraction => ({ sessionId: 'session', inputId, turn: 1, current: () => true, signal: new AbortController().signal, kind, callId, media: { name: 'test.png', mimeType: 'image/png', bytes: Buffer.from('bounded') } })
   return { bridge, store, message, session, send: (r = request()) => media(r), request, finish }
@@ -44,8 +44,23 @@ it('refuses disconnected, stale, aborted, cross-session or wrong-input capabilit
   for (const change of [{ current: () => false }, { inputId: 'other' }, { sessionId: 'other' }, { signal: AbortSignal.abort() }]) {
     await expect(f.send({ ...f.request(), ...change })).rejects.toThrow()
   }
-  f.bridge.setConnected(false); await expect(f.send()).rejects.toThrow()
+  f.bridge.setConnected(false); await expect(f.send()).rejects.toThrow('did not reconnect in time')
   expect(f.message.sendFile).not.toHaveBeenCalled(); await f.bridge.close()
+})
+it('waits out a short reconnect for an approved upload instead of failing', async () => {
+  const f = await fixture()
+  f.bridge.setConnected(false)
+  const sending = f.send()
+  setTimeout(() => f.bridge.setConnected(true), 10)
+  expect((await sending).delivery).toBe('sent')
+  expect(f.message.sendFile).toHaveBeenCalledOnce()
+  await f.bridge.close()
+}, 5_000)
+it('names a finished turn instead of a generic scope error', async () => {
+  const f = await fixture()
+  f.bridge.setConnected(false)
+  await expect(f.send({ ...f.request(), current: () => false })).rejects.toThrow('the approval is no longer active')
+  await f.bridge.close()
 })
 it('quarantines ambiguous sends and repeated call IDs without retry; recovery never uploads media', async () => {
   const f = await fixture(); vi.mocked(f.message.sendFile).mockRejectedValue(new Error('timeout'))

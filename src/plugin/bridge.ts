@@ -44,6 +44,8 @@ export interface BindingStore {
 const SENT_KEEP = 512
 /** A whole text batch may outlive one slow bubble; each bubble has its own bound. */
 const TEXT_DELIVERY_WINDOW_MS = 90_000
+/** An approved upload may wait out one reconnect cycle before it is declared failed. */
+const MEDIA_RECONNECT_WAIT_MS = 60_000
 function prune(receipts: Receipt[]): Receipt[] {
   const sent = receipts.filter(receipt => receipt.delivery === 'sent')
   if (sent.length <= SENT_KEEP) return receipts
@@ -64,10 +66,58 @@ export class ChannelBridge {
   private generation = 0
   private connected = true
   private readonly interactions: ChannelInteractions
-  constructor(private readonly host: NativeHost, private readonly store: BindingStore, private readonly commands?: BindingCommands, private readonly log: ChannelLog = silentLog, private readonly diagnose: LogEvent = () => {}) {
+  private readonly connectionWaiters = new Set<(ok: boolean) => void>()
+  constructor(private readonly host: NativeHost, private readonly store: BindingStore, private readonly commands?: BindingCommands, private readonly log: ChannelLog = silentLog, private readonly diagnose: LogEvent = () => {}, private readonly mediaReconnectWaitMs = MEDIA_RECONNECT_WAIT_MS) {
     this.interactions = new ChannelInteractions(() => this.connected && !this.closed, 120_000, diagnose)
   }
-  setConnected(healthy: boolean): void {this.connected=healthy;if(!healthy)this.interactions.cancel()}
+  setConnected(healthy: boolean): void {
+    this.connected = healthy
+    if (!healthy) this.interactions.cancel()
+    else this.releaseWaiters(true)
+  }
+  private releaseWaiters(ok: boolean): void {
+    for (const waiter of [...this.connectionWaiters]) waiter(ok)
+    this.connectionWaiters.clear()
+  }
+  /** Wait, bounded, for the transport to come back; an approved upload may outlive a blip. */
+  private waitForConnection(timeoutMs: number, signal: AbortSignal): Promise<boolean> {
+    if (this.connected) return Promise.resolve(true)
+    if (this.closed) return Promise.resolve(false)
+    return new Promise<boolean>(resolve => {
+      let done = false
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const waiter = {
+        wake: (ok: boolean) => {
+          if (done) return
+          done = true
+          if (timer !== undefined) clearTimeout(timer)
+          signal.removeEventListener('abort', abort)
+          this.connectionWaiters.delete(waiter.wake)
+          resolve(ok)
+        },
+      }
+      const abort = () => waiter.wake(false)
+      timer = setTimeout(() => waiter.wake(false), timeoutMs)
+      timer.unref?.()
+      signal.addEventListener('abort', abort, { once: true })
+      this.connectionWaiters.add(waiter.wake)
+      // A reconnect may have won the race before we registered.
+      if (this.connected) waiter.wake(true)
+      else if (this.closed) waiter.wake(false)
+    })
+  }
+  /** Name the exact scope failure instead of one generic scope error. */
+  private mediaScopeReason(generation: number, session: NativeSession | undefined, request: MediaInteraction): string {
+    if (this.closed) return 'Channel media not sent: the channel is closed.'
+    if (generation !== this.generation) return 'Channel media not sent: this turn was cancelled.'
+    if (session ? this.session !== session : this.store.read().sessionId !== request.sessionId) {
+      return 'Channel media not sent: the turn already ended.'
+    }
+    if (!request.current()) return 'Channel media not sent: the approval is no longer active.'
+    if (request.signal.aborted) return 'Channel media not sent: the request was cancelled.'
+    if (!this.connected) return 'Channel media not sent: the channel did not reconnect in time.'
+    return 'Channel media delivery scope is no longer active.'
+  }
   async approveShared(scope: ApprovalInteraction, destination: () => Promise<ChannelMessage>, settled: Promise<ApprovalOutcome>): Promise<ApprovalOutcome> {
     if (!this.connected || this.closed || this.store.read().sessionId !== scope.sessionId) {
       // The desktop prompt still appears after this returns unavailable, so the
@@ -252,7 +302,14 @@ export class ChannelBridge {
   }
   private async sendMedia(receiptId: string, session: NativeSession|undefined, generation: number, message: ChannelMessage, request: MediaInteraction): Promise<MediaDeliveryResult> {
     const current = () => !this.closed && this.connected && generation === this.generation && (session?this.session===session:this.store.read().sessionId===request.sessionId) && request.current() && !request.signal.aborted
-    if (!current()) throw new Error('Channel media delivery scope is no longer active.')
+    if (!current()) {
+      // Only a plain reconnect is worth waiting for; an ended turn or a revoked
+      // approval is terminal right away.
+      if (!this.connected && !this.closed && request.current() && !request.signal.aborted) {
+        await this.waitForConnection(this.mediaReconnectWaitMs, request.signal)
+      }
+      if (!current()) throw new Error(this.mediaScopeReason(generation, session, request))
+    }
     const mode = request.kind === 'voice' && (message.nativeVoice === false || message.supportsNativeVoice?.(request.media) === false) ? 'file' : request.kind
     const item: StoredMediaReceipt = { callId: request.callId, name: request.media.name, bytes: request.media.bytes.byteLength, mode, delivery: 'sending' }
     const prior = await this.serial(async () => {
@@ -332,6 +389,8 @@ export class ChannelBridge {
   async drain(): Promise<void> { await this.tail; await Promise.all([...this.work]); await this.tail }
   async close(): Promise<void> {
     this.closed = true; this.generation++; this.interactions.cancel(); this.bindingStop.abort()
+    // A pending reconnect wait must not outlive the binding.
+    this.releaseWaiters(false)
     this.session?.cancel()
     await this.tail
     this.session?.cancel()
