@@ -183,13 +183,22 @@ export class TelegramAdapter implements ChannelAdapter {
         () => this.api.photo(token,ownerUserId,media,cancellation ? AbortSignal.any([signal,cancellation]) : signal)),
       sendFile: (media, cancellation) => this.deliver('file',
         () => this.api.file(token,ownerUserId,media,cancellation ? AbortSignal.any([signal,cancellation]) : signal)),
-      sendVoice: (media, cancellation) => this.deliver('voice', async () => {
-        const combined = cancellation ? AbortSignal.any([signal,cancellation]) : signal
-        // The upload has no visible progress; announce it first and let the
-        // action land before the note appears, so the owner sees it in time.
-        await this.api.request(token,'sendChatAction',{chat_id:ownerUserId,action:'upload_voice'},combined).catch(()=>{})
-        return this.api.voice(token,ownerUserId,media,combined)
-      }),
+      sendVoice: (media, cancellation) => {
+        // The announce round trip and the upload share one delivery window, and
+        // a stalled proxy can hide which half ate it. Record both halves.
+        const timing: LogFields = {}
+        return this.deliver('voice', async () => {
+          const combined = cancellation ? AbortSignal.any([signal,cancellation]) : signal
+          // The upload has no visible progress; announce it first and let the
+          // action land before the note appears, so the owner sees it in time.
+          const announced = Date.now()
+          await this.api.request(token,'sendChatAction',{chat_id:ownerUserId,action:'upload_voice'},combined).catch(()=>{})
+          timing.actionMs = Date.now() - announced
+          const started = Date.now()
+          try { return await this.api.voice(token,ownerUserId,media,combined) }
+          finally { timing.uploadMs = Date.now() - started }
+        }, timing)
+      },
       responding: async callback => {
         const typing = new AbortController(), combined = AbortSignal.any([signal,typing.signal])
         const work = (async()=>{
