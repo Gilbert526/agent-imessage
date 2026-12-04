@@ -107,15 +107,20 @@ export class TelegramAdapter implements ChannelAdapter {
       send: async value => {
         const parts = splitTelegramLines(value)
         const gaps = planLineGaps(parts)
+        // Whole-burst deadline: the chat-action round trips count too, so the
+        // delivery stays inside the 30s bound even on a slow proxy.
+        const deadline = Date.now() + LINE_PAUSE_BUDGET_MS
         for (const [index, part] of parts.entries()) {
           await this.api.request(token,'sendMessage',{chat_id:ownerUserId,text:part},signal)
           const gap = gaps[index]
           if (gap === undefined) break
           // A delivered message clears the client's typing state, so re-arm it
-          // immediately: the gap then reads as "still typing" until the next
-          // bubble lands, whatever that gap works out to.
-          void this.api.request(token,'sendChatAction',{chat_id:ownerUserId,action:'typing'},signal).catch(()=>{})
-          if (gap > 0) await pause(signal, gap)
+          // and wait for it to land before the pause starts. Fire-and-forget put
+          // the request in flight past the next bubble, so the indicator only
+          // showed up after the last line.
+          await this.api.request(token,'sendChatAction',{chat_id:ownerUserId,action:'typing'},signal).catch(()=>{})
+          const wait = Math.min(gap, Math.max(0, deadline - Date.now()))
+          if (wait > 0) await pause(signal, wait)
         }
       },
       sendApproval: async (value, approvalToken, cancellation) => {
@@ -146,11 +151,11 @@ export class TelegramAdapter implements ChannelAdapter {
       },
       sendImage: (media, cancellation) => this.api.photo(token,ownerUserId,media,cancellation ? AbortSignal.any([signal,cancellation]) : signal),
       sendFile: (media, cancellation) => this.api.file(token,ownerUserId,media,cancellation ? AbortSignal.any([signal,cancellation]) : signal),
-      sendVoice: (media, cancellation) => {
+      sendVoice: async (media, cancellation) => {
         const combined = cancellation ? AbortSignal.any([signal,cancellation]) : signal
-        // The upload has no visible progress; a chat action at least tells the
-        // owner the voice note is on its way before the bubble appears.
-        void this.api.request(token,'sendChatAction',{chat_id:ownerUserId,action:'upload_voice'},combined).catch(()=>{})
+        // The upload has no visible progress; announce it first and let the
+        // action land before the note appears, so the owner sees it in time.
+        await this.api.request(token,'sendChatAction',{chat_id:ownerUserId,action:'upload_voice'},combined).catch(()=>{})
         return this.api.voice(token,ownerUserId,media,combined)
       },
       responding: async callback => {
