@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, stat, realpath } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { TelegramApi, TelegramError, supportsTelegramVoice } from '../src/channels/telegram-api.js'
-import { TelegramAdapter, splitTelegramText } from '../src/channels/telegram.js'
+import { TelegramAdapter, splitTelegramLines, splitTelegramText, MAX_LINE_PARTS } from '../src/channels/telegram.js'
 import type { ChannelMessage } from '../src/channels/types.js'
 import type { RouteState } from '../src/channels/state.js'
 import { opusFixture } from './voice-fixture.js'
@@ -44,8 +44,24 @@ it('accepts only owner private text, ignores edited updates, rejects attachment 
   await adapter.stop()
   await expect(adapter.scheduledMessage('no','no')).rejects.toThrow('not connected')
 })
-it('renders approval buttons and accepts callbacks only from the owner on the bot’s private message', async () => {
-  const token = 'a-12345678-abcd-4123-9123-123456789abc'
+it('sends each non-empty line as its own chat message', async () => {
+  vi.spyOn(Math,'random').mockReturnValue(0)
+  const { adapter, messages, request } = setup([inbound(1)])
+  await adapter.start(); await expect.poll(()=>messages.length).toBe(1)
+  await messages[0]!.send('第一行\n\n  \n第二行\r\n第三行')
+  const sent = request.mock.calls.filter(c=>c[1]==='sendMessage').map(c=>(c[2] as {text:string}).text)
+  expect(sent).toEqual(['第一行','第二行','第三行'])
+})
+it('keeps a wall of lines as one chunked reply instead of many bubbles', () => {
+  const wall = Array.from({length: MAX_LINE_PARTS + 1},(_,i)=>`line ${i}`).join('\n')
+  expect(splitTelegramLines(wall)).toEqual([wall])
+})
+it('falls back to the 4096-character chunker for one oversized line', () => {
+  const parts = splitTelegramLines('x'.repeat(5000))
+  expect(parts).toHaveLength(2)
+  expect(parts.join('')).toBe('x'.repeat(5000))
+})
+it('renders approval buttons and accepts callbacks only from the owner on the bot’s private message', async () => {  const token = 'a-12345678-abcd-4123-9123-123456789abc'
   const click = (update_id: number, fromId = 456, chatType = 'private', authorId = 123, data = `dsh:approve:${token}`) => ({
     update_id,
     callback_query: {

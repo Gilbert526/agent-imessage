@@ -15,6 +15,29 @@ export function splitTelegramText(text: string, limit = 4096): string[] {
   if (part) result.push(part)
   return result
 }
+
+/** Upper bound on humanized line splitting; a longer wall of lines stays one reply. */
+export const MAX_LINE_PARTS = 12
+/** Total typing-style gaps one delivery may spend; bridge.deliver is bounded at 30s. */
+const LINE_PAUSE_BUDGET_MS = 20_000
+
+/**
+ * One chat message per non-empty line, so a reply arrives as a short burst of
+ * bubbles. Over MAX_LINE_PARTS lines the text is not split by line at all and
+ * falls back to the 4096-character chunker.
+ */
+export function splitTelegramLines(text: string, limit = 4096, maxParts = MAX_LINE_PARTS): string[] {
+  const trimmed = text.trim()
+  if (!trimmed) return []
+  const lines = trimmed.split(/\r?\n/).map(line => line.replace(/\s+$/u, '')).filter(line => line.trim().length > 0)
+  if (lines.length > maxParts) return splitTelegramText(trimmed, limit)
+  return lines.flatMap(line => line.length > limit ? splitTelegramText(line, limit) : line)
+}
+
+/** Typing-style gap before a part: longer next text reads as longer typing, plus jitter. */
+function lineGap(next: string): number {
+  return 350 + Math.min(1800, next.length * 15) + Math.random() * 300
+}
 const approvalCallback = /^dsh:(approve|deny):(a-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/
 
 export interface TelegramCredential { token: string; botId: string; ownerUserId: string }
@@ -57,7 +80,14 @@ export class TelegramAdapter implements ChannelAdapter {
     const {token,ownerUserId} = this.credential
     return {id,text,nativeVoice:true,supportsNativeVoice:supportsTelegramVoice,
       send: async value => {
-        for (const part of splitTelegramText(value)) await this.api.request(token,'sendMessage',{chat_id:ownerUserId,text:part},signal)
+        let paused = 0
+        for (const [index, part] of splitTelegramLines(value).entries()) {
+          if (index > 0) {
+            const gap = Math.min(lineGap(part), Math.max(0, LINE_PAUSE_BUDGET_MS - paused))
+            if (gap > 0) { await pause(signal, gap); paused += gap }
+          }
+          await this.api.request(token,'sendMessage',{chat_id:ownerUserId,text:part},signal)
+        }
       },
       sendApproval: async (value, approvalToken, cancellation) => {
         const combined = AbortSignal.any([signal, cancellation])
