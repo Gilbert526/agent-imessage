@@ -43,7 +43,10 @@ it('does not resend an ambiguous external send or quarantine a still-running sen
   expect(recovery).not.toHaveBeenCalled();expect(f.store.read().receipts[0]?.delivery).toBe('sending')
   attempt.reject(new Error('unknown outcome'));await sending
   expect(f.store.read().receipts[0]?.delivery).toBe('uncertain')
-  await f.bridge.recover(recovery);expect(send).toHaveBeenCalledOnce();await f.bridge.close()
+  // The ambiguous answer itself is never resent; the owner only gets one note.
+  expect(send).toHaveBeenCalledTimes(2)
+  expect(send).toHaveBeenLastCalledWith('刚才那条可能没送到，要不要我再发一遍？')
+  await f.bridge.recover(recovery);expect(send).toHaveBeenCalledTimes(2);await f.bridge.close()
 })
 
 it.each([false,true])('keeps live channel execution out of reconnect recovery; streaming=%s',async streaming=>{

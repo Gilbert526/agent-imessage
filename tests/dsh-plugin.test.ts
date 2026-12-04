@@ -101,6 +101,15 @@ it('failed provider send is uncertain and not retried on restart', async () => {
   const next = fixture(f.store.read()), delivery = vi.fn(); await next.bridge.recover(delivery)
   expect(delivery).not.toHaveBeenCalled(); await f.bridge.close(); await next.bridge.close()
 })
+it('tells the owner once when a text delivery is uncertain', async () => {
+  const f = fixture(), m = message('1')
+  vi.mocked(m.send).mockRejectedValueOnce(new Error('synthetic transport failure')).mockResolvedValue(undefined)
+  await f.bridge.receive(m); f.runs[0]!.result.resolve({ text: 'result', reason: 'completed' }); await f.bridge.drain()
+  expect(f.store.read().receipts[0]!.delivery).toBe('uncertain')
+  expect(m.send).toHaveBeenCalledTimes(2)
+  expect(m.send).toHaveBeenLastCalledWith('刚才那条可能没送到，要不要我再发一遍？')
+  await f.bridge.close()
+})
 const event = (type: string, data: unknown) => ({ type, data }) as SessionEvent
 it('reconstructs the exact claimed turn even when pre-step rejected before user/message', () => {
   const events = [event('agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [{ id: 'owned' }, { id: 'other' }] }),

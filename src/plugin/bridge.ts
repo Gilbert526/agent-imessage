@@ -318,7 +318,16 @@ export class ChannelBridge {
       catch (error) { this.log('delivery-uncertain', error); delivery = 'uncertain' }
       // A crash or failed commit here leaves 'sending'; recovery quarantines it.
       await this.serial(() => this.replace({ ...receipt, delivery }))
+      // An ambiguous delivery is never retried automatically. One short note
+      // tells the owner it may not have arrived, so they can ask for a resend.
+      if (delivery === 'uncertain' && !this.closed) await this.notifyUncertain(message)
     } finally { this.delivering.delete(receipt.id) }
+  }
+  /** One quiet note after an ambiguous delivery; lost notes are dropped, not retried. */
+  private async notifyUncertain(message: ChannelMessage): Promise<void> {
+    try {
+      await bounded(message.send('刚才那条可能没送到，要不要我再发一遍？'), 30_000, this.bindingStop.signal)
+    } catch { /* the note is best effort too */ }
   }
   async drain(): Promise<void> { await this.tail; await Promise.all([...this.work]); await this.tail }
   async close(): Promise<void> {
