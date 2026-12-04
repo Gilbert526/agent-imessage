@@ -51,6 +51,8 @@ it('sends each non-empty line as its own chat message', async () => {
   await messages[0]!.send('第一行\n\n  \n第二行\r\n第三行')
   const sent = request.mock.calls.filter(c=>c[1]==='sendMessage').map(c=>(c[2] as {text:string}).text)
   expect(sent).toEqual(['第一行','第二行','第三行'])
+  // The gaps between bubbles keep the owner seeing "typing…" instead of silence.
+  expect(request.mock.calls.filter(c=>c[1]==='sendChatAction')).toHaveLength(2)
 })
 it('keeps a wall of lines as one chunked reply instead of many bubbles', () => {
   const wall = Array.from({length: MAX_LINE_PARTS + 1},(_,i)=>`line ${i}`).join('\n')

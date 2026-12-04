@@ -84,7 +84,12 @@ export class TelegramAdapter implements ChannelAdapter {
         for (const [index, part] of splitTelegramLines(value).entries()) {
           if (index > 0) {
             const gap = Math.min(lineGap(part), Math.max(0, LINE_PAUSE_BUDGET_MS - paused))
-            if (gap > 0) { await pause(signal, gap); paused += gap }
+            if (gap > 0) {
+              // Keep "typing" alive across the gap: one sendChatAction outlives
+              // the longest pause, so the burst reads as one person still typing.
+              void this.api.request(token,'sendChatAction',{chat_id:ownerUserId,action:'typing'},signal).catch(()=>{})
+              await pause(signal, gap); paused += gap
+            }
           }
           await this.api.request(token,'sendMessage',{chat_id:ownerUserId,text:part},signal)
         }
