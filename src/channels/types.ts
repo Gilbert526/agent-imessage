@@ -2,8 +2,17 @@ import type { ApprovalPromptOutcome } from './approval.js'
 import type { OutboundMediaPayload } from '../media.js'
 import type { RuntimeView } from '../types.js'
 
+/** A file this plugin downloaded for one inbound message. */
+export interface ChannelAttachment {
+  kind: 'image'
+  /** Path relative to the bound workspace, safe to read with read_image. */
+  path: string
+}
+
 /** Text-only inbound message accepted by the security filter. */
 export interface ChannelMessage {
+  /** Files downloaded for this message; the model is told where they live. */
+  attachments?: readonly ChannelAttachment[]
   /** False when the provider cannot deliver native voice messages. */
   nativeVoice?: boolean
   /** Check the actual payload before native delivery; incompatible audio must use file delivery. */

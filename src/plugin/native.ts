@@ -16,6 +16,7 @@ import type {} from '@deepseek-ai/dsh-sandbox-policy'
 import { sendApprovedMedia } from './approved-media.js'
 import { announceChannelNotice, channelLabel, registerChannelPrompt } from './chat-style.js'
 import { VOICE_INBOX_DIRNAME } from './voice-inbox.js'
+import type { ChannelAttachment } from '../channels/types.js'
 import { createPreferenceStore } from '../shared/preferences.js'
 import type { InteractionHandlers, InteractionScope } from './interaction-types.js'
 import type { NativeHost, NativeSession, NativeResult, NativePreferences } from './bridge.js'
@@ -45,6 +46,11 @@ export function textOf(content: readonly unknown[]): string {
 /** A step that still carries a tool call is the model speaking before it acts. */
 export function hasToolCall(content: readonly unknown[]): boolean {
   return content.some(block => block && typeof block === 'object' && 'type' in block && block.type === 'tool-call')
+}
+/** One relayed message as a markdown quote, so the GUI shows the envelope. */
+export function quoteRelayed(text: string): string {
+  return text.replace(/\r\n?/g, '\n').split('\n')
+    .map(line => line.trim() === '' ? '>' : `> ${line}`).join('\n')
 }
 /** Drop segments already delivered mid-turn; an empty remainder needs no final send. */
 export function withoutRelayed(input: { relayed: string }, result: NativeResult): NativeResult {
@@ -335,7 +341,7 @@ export class DshNativeHost implements NativeHost {
       // L3: a delivery note travels through the Agent inbox (`next-step`), so
       // the next pre-step claims it before the inbound message it explains.
       injectNotice: (account: string, summary: string) => announceChannelNotice(agent, account, summary),
-      submit: (id, text, progress, interactions, media, stream, notice, relay) => {
+      submit: (id, text, progress, interactions, media, stream, notice, relay, attachments) => {
         let rejectResult!: (reason: unknown) => void
         const result = new Promise<NativeResult>((resolve, reject) => {
           rejectResult = reject
@@ -354,11 +360,20 @@ export class DshNativeHost implements NativeHost {
         try {
           if (!isLive()) throw new Error('Channel session is no longer live')
           // Relay envelope: the model must know this input crossed a channel,
-          // and which one. `<<<`/`>>>` never appear in ordinary chat, so a
-          // message that itself contains quotes stays unambiguous.
-          const relayed = this.channelKind && text
-            ? `message relayed by plugin 'dsh-channels' from channel '${this.channelKind}'\n<<<\n${text}\n>>>`
-            : text
+          // and which one. The body stays a markdown quote so the GUI shows a
+          // quoted envelope; downloaded files follow it as plain metadata.
+          let relayed = text
+          if (this.channelKind && (text || attachments?.length)) {
+            const lines = [
+              `message relayed by plugin 'dsh-channels' from channel '${this.channelKind}'`,
+              text ? quoteRelayed(text) : '（ta 只发了图片，没有文字）',
+            ]
+            if (attachments?.length) lines.push('', ...attachments.map(attachment => `[图片] ${attachment.path}（需要看内容时请调用 read_image）`))
+            relayed = lines.join('\n')
+          } else if (attachments?.length) {
+            relayed = [text, ...attachments.map(attachment => `[图片] ${attachment.path}（需要看内容时请调用 read_image）`)]
+              .filter(line => line !== '').join('\n\n')
+          }
           const message = freezeMessage({ id: MessageId(id), role: 'user', content: [{ type: 'text', text: relayed }], source: { kind: 'dsh-channels' } })
           // No await between status and native admission. DSH resolves closing/abort races.
           const ownsTurn = [...pending].some(([inputId,input]) => input.turn !== undefined && !input.suppressed && !input.controller.signal.aborted && leaders.get(input.turn) === inputId)

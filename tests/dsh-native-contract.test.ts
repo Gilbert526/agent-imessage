@@ -52,13 +52,33 @@ it('subscribes before followup, matches exact agent/input/turn, awaits terminal 
   await session.close(); expect(f.dispose).toHaveBeenCalledTimes(1)
   expect([...f.handlers.values()].every(set => set.size === 0)).toBe(true)
 })
-it('wraps channel input in a relay envelope naming the channel kind', async () => {
+it('wraps channel input in a quoted relay envelope naming the channel kind', async () => {
   const f = runtime('telegram'), session = await f.host.open()
   let input: any
   f.agent.followup.mockImplementation(value => { input = value; f.emit('agent/inbox/claimed', { agent: f.agent, message: value, turn: 7 }) })
-  const operation = session.submit('relayed-input', '下午三点出发', () => {})
+  const operation = session.submit('relayed-input', '下午三点出发\n\n第二段', () => {})
   await operation.admitted
-  expect(input.content).toEqual([{ type: 'text', text: "message relayed by plugin 'dsh-channels' from channel 'telegram'\n<<<\n下午三点出发\n>>>" }])
+  expect(input.content).toEqual([{ type: 'text', text: "message relayed by plugin 'dsh-channels' from channel 'telegram'\n> 下午三点出发\n>\n> 第二段" }])
+  await session.close()
+})
+it('appends downloaded images after the quoted envelope', async () => {
+  const f = runtime('telegram'), session = await f.host.open()
+  let input: any
+  f.agent.followup.mockImplementation(value => { input = value; f.emit('agent/inbox/claimed', { agent: f.agent, message: value, turn: 7 }) })
+  const operation = session.submit('image-input', '这是报错截图', () => {}, undefined, undefined, undefined, undefined, undefined,
+    [{ kind: 'image', path: 'inbox/telegram-1.jpg' }])
+  await operation.admitted
+  expect(input.content).toEqual([{ type: 'text', text: "message relayed by plugin 'dsh-channels' from channel 'telegram'\n> 这是报错截图\n\n[图片] inbox/telegram-1.jpg（需要看内容时请调用 read_image）" }])
+  await session.close()
+})
+it('describes an image-only message without an empty quote', async () => {
+  const f = runtime('telegram'), session = await f.host.open()
+  let input: any
+  f.agent.followup.mockImplementation(value => { input = value; f.emit('agent/inbox/claimed', { agent: f.agent, message: value, turn: 7 }) })
+  const operation = session.submit('image-only', '', () => {}, undefined, undefined, undefined, undefined, undefined,
+    [{ kind: 'image', path: 'inbox/telegram-2.png' }])
+  await operation.admitted
+  expect(input.content).toEqual([{ type: 'text', text: "message relayed by plugin 'dsh-channels' from channel 'telegram'\n（ta 只发了图片，没有文字）\n\n[图片] inbox/telegram-2.png（需要看内容时请调用 read_image）" }])
   await session.close()
 })
 it('leaves desktop input unwrapped when no channel kind is configured', async () => {
