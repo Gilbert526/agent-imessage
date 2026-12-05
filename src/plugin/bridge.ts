@@ -9,11 +9,14 @@ import type { ApprovalOutcome } from '@deepseek-ai/dsh-user-approval'
 import type { ApprovalInteraction, InteractionHandlers } from './interaction-types.js'
 import type { ChannelMessage } from '../channels/types.js'
 import type { MediaHandler, MediaInteraction, MediaDeliveryResult, StoredMediaReceipt } from './media-delivery.js'
+import { deliveryNoticeText, type DeliveryRecord } from './chat-style.js'
 
 export interface NativeResult { text: string; reason: string; suppressed?: boolean | undefined; alreadySent?: boolean | undefined }
 export interface NativeSession {
   readonly id: string
   isLive?(): boolean
+  /** Queue a delivery note the model reads before its next inbound message. */
+  injectNotice?(account: string, summary: string): void
   submit(id: string, text: string, progress: () => void, interactions?: InteractionHandlers, media?: MediaHandler, stream?: (text:string)=>void, notice?: (text:string)=>Promise<void>, relay?: (text:string)=>Promise<void>): { admitted: Promise<void>; result: Promise<NativeResult> }
   cancel(): void
   close(): Promise<void>
@@ -39,6 +42,9 @@ export interface BindingStore {
   read(): BindingState
   write(value: BindingState): Promise<void>
 }
+
+/** Owner-facing label for one outbound media kind. */
+const MEDIA_LABELS: Readonly<Record<string, string>> = { voice: '语音', image: '图片', file: '文件' }
 
 /** Keep every unsettled receipt and the most recent settled ones; older ids are provider-deduped. */
 const SENT_KEEP = 512
@@ -67,6 +73,16 @@ export class ChannelBridge {
   private connected = true
   private readonly interactions: ChannelInteractions
   private readonly connectionWaiters = new Set<(ok: boolean) => void>()
+  /**
+   * Delivery notes waiting for the next inbound message. A failed delivery is
+   * only actionable once the model answers again, so notes are held here and
+   * injected right before that reply rather than waking an idle Agent.
+   */
+  private readonly pendingDelivery: DeliveryRecord[] = []
+  /** Older failures folded away by the buffer bound; reported as a count. */
+  private droppedNotices = 0
+  /** Bound on retained failures: a burst of failures is one story, not a log. */
+  private static readonly MAX_NOTICES = 8
   constructor(private readonly host: NativeHost, private readonly store: BindingStore, private readonly commands?: BindingCommands, private readonly log: ChannelLog = silentLog, private readonly diagnose: LogEvent = () => {}, private readonly mediaReconnectWaitMs = MEDIA_RECONNECT_WAIT_MS) {
     this.interactions = new ChannelInteractions(() => this.connected && !this.closed, 120_000, diagnose)
   }
@@ -253,6 +269,7 @@ export class ChannelBridge {
         const receipt: Receipt = { id: message.id, inputId: randomUUID(), sessionId: this.session.id, delivery: 'pending' }
         await this.replace(receipt)
         const session = this.session
+        this.flushNotices(session)
         let streamed=false, streamChain=Promise.resolve()
         const stream=message.progressText ? (text:string)=>{
           streamChain=streamChain.then(async()=>{
@@ -332,6 +349,7 @@ export class ChannelBridge {
       await bounded(send(request.media, signal), 30000, signal)
       delivery = 'sent'
     } catch { /* Ambiguous provider errors are quarantined, never retried. */ }
+    if (delivery === 'uncertain') this.rememberDelivery({ media: { kind: MEDIA_LABELS[request.kind] ?? request.kind, name: item.name } })
     await this.serial(async () => {
       const receipt = this.store.read().receipts.find(r => r.id === receiptId)
       if (!receipt) throw new Error('Channel media receipt missing.')
@@ -377,14 +395,40 @@ export class ChannelBridge {
       await this.serial(() => this.replace({ ...receipt, delivery }))
       // An ambiguous delivery is never retried automatically. One short note
       // tells the owner it may not have arrived, so they can ask for a resend.
-      if (delivery === 'uncertain' && !this.closed) await this.notifyUncertain(message)
+      if (delivery === 'uncertain' && !this.closed) await this.notifyUncertain(message, text)
     } finally { this.delivering.delete(receipt.id) }
   }
-  /** One quiet note after an ambiguous delivery; lost notes are dropped, not retried. */
-  private async notifyUncertain(message: ChannelMessage): Promise<void> {
+  /**
+   * One quiet note after an ambiguous delivery; lost notes are dropped, not
+   * retried. The same failure is queued for the model: the owner sees "maybe
+   * not delivered", the model learns which reply, so it can own the gap
+   * instead of asking which message the owner means.
+   */
+  private async notifyUncertain(message: ChannelMessage, text: string): Promise<void> {
+    this.rememberDelivery({ text })
     try {
       await bounded(message.send('刚才那条可能没送到，要不要我再发一遍？'), 30_000, this.bindingStop.signal)
     } catch { /* the note is best effort too */ }
+  }
+  /** Keep one failure record, folding the oldest away past the bound. */
+  private rememberDelivery(record: DeliveryRecord): void {
+    this.pendingDelivery.push(record)
+    if (this.pendingDelivery.length > ChannelBridge.MAX_NOTICES) {
+      this.pendingDelivery.shift()
+      this.droppedNotices += 1
+    }
+  }
+  /**
+   * Hand queued delivery notes to the model. Called right before an inbound
+   * message is admitted, so the note is claimed ahead of the message it
+   * explains (`next-step` is claimed before `next-turn`).
+   */
+  private flushNotices(session: NativeSession): void {
+    if (this.pendingDelivery.length === 0) return
+    const note = deliveryNoticeText(this.pendingDelivery.splice(0), this.droppedNotices)
+    this.droppedNotices = 0
+    if (note === undefined) return
+    try { session.injectNotice?.(note.account, note.summary) } catch { /* best effort */ }
   }
   async drain(): Promise<void> { await this.tail; await Promise.all([...this.work]); await this.tail }
   async close(): Promise<void> {

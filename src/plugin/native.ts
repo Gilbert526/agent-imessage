@@ -14,6 +14,9 @@ import type {} from '@deepseek-ai/dsh-subprocess'
 import type {} from '@deepseek-ai/dsh-sandbox'
 import type {} from '@deepseek-ai/dsh-sandbox-policy'
 import { sendApprovedMedia } from './approved-media.js'
+import { announceChannelNotice, channelLabel, registerChannelPrompt } from './chat-style.js'
+import { VOICE_INBOX_DIRNAME } from './voice-inbox.js'
+import { createPreferenceStore } from '../shared/preferences.js'
 import type { InteractionHandlers, InteractionScope } from './interaction-types.js'
 import type { NativeHost, NativeSession, NativeResult, NativePreferences } from './bridge.js'
 import { ownsSession, type LegacySessionIdentity } from './identity.js'
@@ -29,6 +32,12 @@ declare module '@deepseek-ai/dsh-llm' {
     'dsh-channels': { kind: 'dsh-channels' }
   }
 }
+
+/**
+ * Chat-style preferences are user data, not binding config: editing one must
+ * never change a binding fingerprint and restart the transport.
+ */
+const preferences = createPreferenceStore()
 
 export function textOf(content: readonly unknown[]): string {
   return content.flatMap(block => block && typeof block === 'object' && 'type' in block && block.type === 'text' && 'text' in block && typeof block.text === 'string' ? [block.text] : []).join('')
@@ -178,6 +187,13 @@ export class DshNativeHost implements NativeHost {
     // These feeds are scope-filtered: registering on the Agent's own context keeps every
     // other session's traffic out of this binding and unwinds automatically on disposal.
     const scoped = agent.ctx
+    // L1 channel facts + L2 chat preferences. Registered on the Agent's own
+    // context, so a GUI session in the same workspace never sees them; a
+    // re-bind releases the previous names before registering again.
+    this.ctx.effect(() => registerChannelPrompt(agent, {
+      facts: () => ({ label: channelLabel(this.channelKind), voiceDir: `${VOICE_INBOX_DIRNAME}/` }),
+      preferences: () => preferences.forBinding(this.binding),
+    }))
     let closing=false
     const finishing=new Set<Promise<void>>()
     type PendingInput = { turn?: number; suppressed?: boolean; text: string; relayed: string; resolve: (value: NativeResult) => void; progress: () => void; controller:AbortController; interactions?:InteractionHandlers | undefined; media?:MediaHandler | undefined; stream?:((text:string)=>void)|undefined; notice?:((text:string)=>Promise<void>)|undefined; relay?:((text:string)=>Promise<void>)|undefined; streamedText?:string; watchdog?:ReturnType<typeof setTimeout>|undefined }
@@ -312,6 +328,9 @@ export class DshNativeHost implements NativeHost {
     return {
       id: agent.id,
       isLive,
+      // L3: a delivery note travels through the Agent inbox (`next-step`), so
+      // the next pre-step claims it before the inbound message it explains.
+      injectNotice: (account: string, summary: string) => announceChannelNotice(agent, account, summary),
       submit: (id, text, progress, interactions, media, stream, notice, relay) => {
         let rejectResult!: (reason: unknown) => void
         const result = new Promise<NativeResult>((resolve, reject) => {
