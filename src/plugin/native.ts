@@ -189,11 +189,15 @@ export class DshNativeHost implements NativeHost {
     const scoped = agent.ctx
     // L1 channel facts + L2 chat preferences. Registered on the Agent's own
     // context, so a GUI session in the same workspace never sees them; a
-    // re-bind releases the previous names before registering again.
-    this.ctx.effect(() => registerChannelPrompt(agent, {
+    // re-bind releases the previous names before registering again. A host
+    // without the cordis `effect` helper (tests, minimal embeddings) still
+    // gets the layers, just without plugin-unload cleanup.
+    const attachPrompt = () => registerChannelPrompt(agent, {
       facts: () => ({ label: channelLabel(this.channelKind), voiceDir: `${VOICE_INBOX_DIRNAME}/` }),
       preferences: () => preferences.forBinding(this.binding),
-    }))
+    })
+    if (typeof this.ctx.effect === 'function') this.ctx.effect(attachPrompt)
+    else attachPrompt()
     let closing=false
     const finishing=new Set<Promise<void>>()
     type PendingInput = { turn?: number; suppressed?: boolean; text: string; relayed: string; resolve: (value: NativeResult) => void; progress: () => void; controller:AbortController; interactions?:InteractionHandlers | undefined; media?:MediaHandler | undefined; stream?:((text:string)=>void)|undefined; notice?:((text:string)=>Promise<void>)|undefined; relay?:((text:string)=>Promise<void>)|undefined; streamedText?:string; watchdog?:ReturnType<typeof setTimeout>|undefined }
