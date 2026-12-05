@@ -142,7 +142,7 @@ const approvalCallback = /^dsh:(approve|deny):(a-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-
 export interface TelegramCredential { token: string; botId: string; ownerUserId: string }
 
 /** A silent listener stays visible in the log at least this often. */
-const HEARTBEAT_MS = 10 * 60_000
+const HEARTBEAT_MS = 60 * 60_000
 
 /** One long-poll consumer per bot, accepting only the configured owner's private DM. */
 export class TelegramAdapter implements ChannelAdapter {
@@ -385,7 +385,7 @@ export class TelegramAdapter implements ChannelAdapter {
     await acknowledgement
   }
   private async run(signal: AbortSignal) {
-    let verified = false, failures = 0, lastSuccess = 0, lastHeartbeat = 0
+    let verified = false, failures = 0, outageStarted = 0, lastSuccess = 0, lastHeartbeat = 0
     while (!signal.aborted) {
       let retryReason: TelegramRetryReason = 'telegram-verify'
       try {
@@ -400,15 +400,21 @@ export class TelegramAdapter implements ChannelAdapter {
         },signal)
         signal.throwIfAborted()
         if (!Array.isArray(batch)) throw new TelegramError(0)
+        // A recovery entry carries the outage length and how many tries it took;
+        // a single-update batch adds nothing on top of its inbound entry.
+        const recoveredAttempts = failures, outageMs = outageStarted === 0 ? undefined : Date.now() - outageStarted
         failures = 0
+        outageStarted = 0
         const at = Date.now(), idleMs = lastSuccess === 0 ? undefined : at - lastSuccess
         lastSuccess = at
         if (this.state.phase !== 'listening') {
           this.publish({phase:'listening',connectedAt:at})
-          this.log('connected', {idleMs})
+          this.log('connected', { idleMs,
+            ...(recoveredAttempts === 0 ? {} : { attempts: recoveredAttempts }),
+            ...(outageMs === undefined ? {} : { outageMs }) })
           lastHeartbeat = at
-        } else if (batch.length > 0) this.log('batch', {updates:batch.length})
-        else if (at - lastHeartbeat >= HEARTBEAT_MS) { this.log('heartbeat', {idleMs}); lastHeartbeat = at }
+        } else if (batch.length > 1) this.log('batch', {updates:batch.length})
+        else if (batch.length === 0 && at - lastHeartbeat >= HEARTBEAT_MS) { this.log('heartbeat', {idleMs}); lastHeartbeat = at }
         for (const item of batch) {
           signal.throwIfAborted()
           retryReason = 'telegram-poll'
@@ -449,9 +455,13 @@ export class TelegramAdapter implements ChannelAdapter {
           return
         }
         if (code === 409) retryReason = 'telegram-conflict'
-        const wait = Math.max(error instanceof TelegramError ? error.retryAfter : 0,Math.min(60_000,1000 * 2 ** Math.min(failures++,6)))
-        this.publish({phase:'retrying',attempt:failures,retryAt:Date.now()+wait,retryReason})
-        this.log('retry', {code, attempt:failures, waitMs:wait, reason:retryReason})
+        const wait = Math.max(error instanceof TelegramError ? error.retryAfter : 0,Math.min(60_000,1000 * 2 ** Math.min(failures,6)))
+        if (failures === 0) outageStarted = Date.now()
+        this.publish({phase:'retrying',attempt:failures+1,retryAt:Date.now()+wait,retryReason})
+        // One entry per outage: the first failure names the reason, the recovery
+        // summary names how many attempts it took.
+        if (failures === 0) this.log('retry', {code, waitMs:wait, reason:retryReason})
+        failures++
         await pause(signal,wait)
       }
     }

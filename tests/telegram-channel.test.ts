@@ -295,6 +295,32 @@ it('treats a 409 poll conflict as recoverable and reconnects instead of dying', 
   expect(events.some(([name]) => name === 'connected')).toBe(true)
   expect(JSON.stringify(events)).not.toContain(credential.token)
 })
+it('summarises one outage instead of logging every retry', async () => {
+  const { adapter, request, events } = setup([])
+  let polls = 0
+  request.mockImplementation(async (_token, method, _body, signal) => {
+    if (method === 'getMe') return { id: 123, is_bot: true }
+    if (method !== 'getUpdates') return true
+    polls += 1
+    if (polls <= 2) throw new TelegramError(0)
+    if (polls === 3) return []
+    return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }))
+  })
+  await adapter.start()
+  await expect.poll(() => adapter.state.phase, { timeout: 8000 }).toBe('listening')
+  expect(events.filter(([name]) => name === 'retry')).toHaveLength(1)
+  const connected = events.filter(([name]) => name === 'connected')
+  expect(connected.at(-1)![1]).toMatchObject({ attempts: 2 })
+  expect(typeof connected.at(-1)![1]?.outageMs).toBe('number')
+  await adapter.stop()
+}, 15_000)
+it('does not log a batch entry for a single update', async () => {
+  const { adapter, store, events } = setup([inbound(1)])
+  await adapter.start()
+  await expect.poll(() => store.state.channelCursor).toBe('2')
+  expect(events.some(([name]) => name === 'batch')).toBe(false)
+  await adapter.stop()
+})
 it('can start again after a terminal error cleared the consumer', async () => {
   const { adapter, request } = setup([])
   let attempts = 0
