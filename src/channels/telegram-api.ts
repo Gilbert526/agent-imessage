@@ -38,14 +38,19 @@ function transportCodeOf(error: unknown): string | undefined {
   }
   return undefined
 }
+/** Per-request cap; a media upload gets its own, longer window. */
+const REQUEST_TIMEOUT_MS = 40_000
+/** Bots may upload up to 50 MB per file; a slow link can legitimately take longer than a text call. */
+const UPLOAD_TIMEOUT_MS = 120_000
+
 /** Fixed origin, bounded responses and sanitized errors: token URLs never escape. */
 export class TelegramApi {
   constructor(private readonly fetcher: typeof fetch = fetch) {}
-  async request(token: string, method: string, body: Record<string, unknown> | FormData, signal: AbortSignal): Promise<unknown> {
+  async request(token: string, method: string, body: Record<string, unknown> | FormData, signal: AbortSignal, timeoutMs = REQUEST_TIMEOUT_MS): Promise<unknown> {
     signal.throwIfAborted()
     try {
       const response = await this.fetcher(`https://api.telegram.org/bot${token}/${method}`, {
-        method:'POST', redirect:'error', signal:AbortSignal.any([signal,AbortSignal.timeout(40_000)]),
+        method:'POST', redirect:'error', signal:AbortSignal.any([signal,AbortSignal.timeout(timeoutMs)]),
         ...(body instanceof FormData ? {body} : {headers:{'content-type':'application/json'},body:JSON.stringify(body)}),
       })
       const reader = response.body?.getReader()
@@ -77,7 +82,7 @@ export class TelegramApi {
     const body = new FormData()
     body.set('chat_id',chat)
     body.set('photo',new Blob([new Uint8Array(media.bytes)],{type:media.mimeType}),media.name)
-    await this.request(token,'sendPhoto',body,signal)
+    await this.request(token,'sendPhoto',body,signal,UPLOAD_TIMEOUT_MS)
   }
   async voice(token: string, chat: string, media: OutboundMediaPayload, signal: AbortSignal) {
     signal.throwIfAborted()
@@ -85,12 +90,12 @@ export class TelegramApi {
     const body = new FormData()
     body.set('chat_id',chat)
     body.set('voice',new Blob([new Uint8Array(media.bytes)],{type:media.mimeType}),media.name)
-    await this.request(token,'sendVoice',body,signal)
+    await this.request(token,'sendVoice',body,signal,UPLOAD_TIMEOUT_MS)
   }
   async file(token: string, chat: string, media: OutboundMediaPayload, signal: AbortSignal) {
     const body = new FormData()
     body.set('chat_id',chat)
     body.set('document',new Blob([new Uint8Array(media.bytes)],{type:media.mimeType}),media.name)
-    await this.request(token,'sendDocument',body,signal)
+    await this.request(token,'sendDocument',body,signal,UPLOAD_TIMEOUT_MS)
   }
 }

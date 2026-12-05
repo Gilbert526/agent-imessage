@@ -52,6 +52,8 @@ const SENT_KEEP = 512
 const TEXT_DELIVERY_WINDOW_MS = 90_000
 /** An approved upload may wait out one reconnect cycle before it is declared failed. */
 const MEDIA_RECONNECT_WAIT_MS = 60_000
+/** A media upload may outlive a text batch on a slow link (Telegram allows 50 MB per file). */
+const MEDIA_DELIVERY_WINDOW_MS = 90_000
 function prune(receipts: Receipt[]): Receipt[] {
   const sent = receipts.filter(receipt => receipt.delivery === 'sent')
   if (sent.length <= SENT_KEEP) return receipts
@@ -343,10 +345,10 @@ export class ChannelBridge {
     let delivery: 'sent' | 'uncertain' = 'uncertain'
     try {
       if (!current()) throw new Error('Channel media delivery cancelled.')
-      const signal = AbortSignal.any([request.signal, this.bindingStop.signal, AbortSignal.timeout(30000)])
+      const signal = AbortSignal.any([request.signal, this.bindingStop.signal, AbortSignal.timeout(MEDIA_DELIVERY_WINDOW_MS)])
       const send = mode === 'voice' ? message.sendVoice.bind(message)
         : mode === 'image' ? (message.sendImage ?? message.sendFile).bind(message) : message.sendFile.bind(message)
-      await bounded(send(request.media, signal), 30000, signal)
+      await bounded(send(request.media, signal), MEDIA_DELIVERY_WINDOW_MS, signal)
       delivery = 'sent'
     } catch { /* Ambiguous provider errors are quarantined, never retried. */ }
     if (delivery === 'uncertain') this.rememberDelivery({ media: { kind: MEDIA_LABELS[request.kind] ?? request.kind, name: item.name } })
