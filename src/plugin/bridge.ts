@@ -81,6 +81,8 @@ export class ChannelBridge {
    * injected right before that reply rather than waking an idle Agent.
    */
   private readonly pendingDelivery: DeliveryRecord[] = []
+  /** One-off notes (a late image became readable) for the next inbound message. */
+  private readonly pendingNotes: Array<{ account: string; summary: string }> = []
   /** Older failures folded away by the buffer bound; reported as a count. */
   private droppedNotices = 0
   /** Bound on retained failures: a burst of failures is one story, not a log. */
@@ -426,7 +428,18 @@ export class ChannelBridge {
    * message is admitted, so the note is claimed ahead of the message it
    * explains (`next-step` is claimed before `next-turn`).
    */
+  /**
+   * Queue one note the model reads before its next inbound message. Used for
+   * events that arrive between turns, such as a split image finally landing.
+   */
+  notice(account: string, summary: string = account): void {
+    this.pendingNotes.push({ account, summary })
+    if (this.pendingNotes.length > ChannelBridge.MAX_NOTICES) this.pendingNotes.shift()
+  }
   private flushNotices(session: NativeSession): void {
+    for (const note of this.pendingNotes.splice(0)) {
+      try { session.injectNotice?.(note.account, note.summary) } catch { /* best effort */ }
+    }
     if (this.pendingDelivery.length === 0) return
     const note = deliveryNoticeText(this.pendingDelivery.splice(0), this.droppedNotices)
     this.droppedNotices = 0
