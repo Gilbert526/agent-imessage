@@ -31,6 +31,11 @@ export function supportsTelegramVoice(media: OutboundMediaPayload): boolean {
 export class TelegramError extends Error {
   constructor(readonly code: number, readonly retryAfter = 0, readonly transportCode?: string) { super('Telegram request failed') }
 }
+/** The id of the message a send method just created, when the response has one. */
+function sentMessageId(result: Record<string, unknown>): number | undefined {
+  const id = result.message_id
+  return typeof id === 'number' && Number.isSafeInteger(id) ? id : undefined
+}
 /** The stable network code behind a fetch failure; provider text is never kept. */
 function transportCodeOf(error: unknown): string | undefined {
   for (const candidate of [error, (error as { cause?: unknown } | null)?.cause]) {
@@ -88,25 +93,25 @@ export class TelegramApi {
       throw new TelegramError(0, 0, transportCodeOf(error))
     }
   }
-  async photo(token: string, chat: string, media: OutboundMediaPayload, signal: AbortSignal) {
+  async photo(token: string, chat: string, media: OutboundMediaPayload, signal: AbortSignal): Promise<number | undefined> {
     const body = new FormData()
     body.set('chat_id',chat)
     body.set('photo',new Blob([new Uint8Array(media.bytes)],{type:media.mimeType}),media.name)
-    await this.request(token,'sendPhoto',body,signal,UPLOAD_TIMEOUT_MS)
+    return sentMessageId(record(await this.request(token,'sendPhoto',body,signal,UPLOAD_TIMEOUT_MS)))
   }
-  async voice(token: string, chat: string, media: OutboundMediaPayload, signal: AbortSignal) {
+  async voice(token: string, chat: string, media: OutboundMediaPayload, signal: AbortSignal): Promise<number | undefined> {
     signal.throwIfAborted()
     if (!supportsTelegramVoice(media)) throw new Error('Telegram native voice requires Ogg Opus, MP3 or M4A; use file delivery for incompatible audio')
     const body = new FormData()
     body.set('chat_id',chat)
     body.set('voice',new Blob([new Uint8Array(media.bytes)],{type:media.mimeType}),media.name)
-    await this.request(token,'sendVoice',body,signal,UPLOAD_TIMEOUT_MS)
+    return sentMessageId(record(await this.request(token,'sendVoice',body,signal,UPLOAD_TIMEOUT_MS)))
   }
-  async file(token: string, chat: string, media: OutboundMediaPayload, signal: AbortSignal) {
+  async file(token: string, chat: string, media: OutboundMediaPayload, signal: AbortSignal): Promise<number | undefined> {
     const body = new FormData()
     body.set('chat_id',chat)
     body.set('document',new Blob([new Uint8Array(media.bytes)],{type:media.mimeType}),media.name)
-    await this.request(token,'sendDocument',body,signal,UPLOAD_TIMEOUT_MS)
+    return sentMessageId(record(await this.request(token,'sendDocument',body,signal,UPLOAD_TIMEOUT_MS)))
   }
   /** Resolve one file id to the path served by the Bot API file endpoint. */
   async getFile(token: string, fileId: string, signal: AbortSignal): Promise<TelegramFile> {

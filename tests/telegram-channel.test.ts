@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { mkdtemp, readFile, rm, stat, realpath, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, stat, realpath, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { TelegramApi, TelegramError, supportsTelegramVoice } from '../src/channels/telegram-api.js'
@@ -457,12 +457,13 @@ it('records one slow-bubble entry when a single bubble outlives five seconds', a
 
 it('keeps a photo and its caption in one message with the file on disk', async () => {
   const cwd = await tempImageDir()
-  const { adapter, messages } = setupImages([photoUpdate(10,{caption:'看看这个'})], {cwd,softNoticeMs:60_000,splitMs:60_000})
+  const { adapter, messages, store } = setupImages([photoUpdate(10,{caption:'看看这个'})], {cwd,softNoticeMs:60_000,splitMs:60_000})
   await adapter.start()
   await expect.poll(()=>messages.length).toBe(1)
   expect(messages[0]!.text).toBe('看看这个')
   expect(messages[0]!.attachments).toEqual([{kind:'image',path:'inbox/telegram-10.jpg'}])
   expect(await readFile(join(cwd,'inbox','telegram-10.jpg'),'utf8')).toBe('image')
+  expect(store.state.mediaPaths).toEqual([{messageId:'10',path:'inbox/telegram-10.jpg'}])
 })
 it('holds the lines sent right after a photo and admits them with the image', async () => {
   const cwd = await tempImageDir()
@@ -564,5 +565,49 @@ it('resumes a pending image left by the previous process', async () => {
   expect(setup.messages[0]!.text).toBe('之前的图')
   expect(setup.messages[0]!.attachments).toEqual([{kind:'image',path:'inbox/telegram-80.jpg'}])
   expect(setup.store.state.pendingImages).toEqual([])
+})
+it('puts a quoted message before ta words as context', async () => {
+  const { adapter, messages } = setup([inbound(1,{reply_to_message:{message_id:900,from:{id:123,is_bot:true},text:'上次说过的那段'}})])
+  await adapter.start(); await expect.poll(()=>messages.length).toBe(1)
+  expect(messages[0]!.text).toBe('[ta 引用了你之前发的消息]\n上次说过的那段\n\ntask')
+})
+it('prefers the selected fragment when ta quotes part of a message', async () => {
+  const { adapter, messages } = setup([inbound(2,{reply_to_message:{message_id:901,from:{id:456,is_bot:false},text:'整条原文'},quote:{text:'只选中的这句'}})])
+  await adapter.start(); await expect.poll(()=>messages.length).toBe(1)
+  expect(messages[0]!.text).toContain('[ta 引用了自己之前发的消息]\n只选中的这句')
+  expect(messages[0]!.text).not.toContain('整条原文')
+})
+it('names the workspace file of a quoted image when it is known', async () => {
+  const { adapter, messages, store } = setup([inbound(3,{reply_to_message:{message_id:902,from:{id:456,is_bot:false},photo:[{file_id:'p1'}]}})])
+  store.state.mediaPaths = [{messageId:'902',path:'inbox/telegram-902.jpg'}]
+  await adapter.start(); await expect.poll(()=>messages.length).toBe(1)
+  expect(messages[0]!.text).toContain('（图片：inbox/telegram-902.jpg）')
+})
+it('falls back when a quoted voice has no local file', async () => {
+  const { adapter, messages } = setup([inbound(4,{reply_to_message:{message_id:903,from:{id:456,is_bot:false},voice:{file_id:'v1',duration:3}}})])
+  await adapter.start(); await expect.poll(()=>messages.length).toBe(1)
+  expect(messages[0]!.text).toContain('（一条语音，本地没有保存）')
+})
+it('remembers the workspace file of a sent image for later quotes', async () => {
+  const { api, adapter, messages, store } = setup([inbound(1)])
+  await adapter.start(); await expect.poll(()=>messages.length).toBe(1)
+  vi.spyOn(api,'photo').mockResolvedValue(77)
+  await messages[0]!.sendImage!({bytes:Buffer.from('x'),name:'shot.png',mimeType:'image/png',relativePath:'inbox/shot.png'})
+  expect(store.state.mediaPaths).toEqual([{messageId:'77',path:'inbox/shot.png'}])
+})
+it('finds an image downloaded before the map existed', async () => {
+  const cwd = await tempImageDir()
+  await mkdir(join(cwd,'inbox'),{recursive:true})
+  await writeFile(join(cwd,'inbox','telegram-904.jpg'),'old')
+  const setup = setupImages([inbound(5,{reply_to_message:{message_id:904,from:{id:456,is_bot:false},photo:[{file_id:'p'}]}})],
+    {cwd,softNoticeMs:60_000,splitMs:60_000})
+  await setup.adapter.start()
+  await expect.poll(()=>setup.messages.length).toBe(1)
+  expect(setup.messages[0]!.text).toContain('（图片：inbox/telegram-904.jpg）')
+})
+it('returns the created message id from a media upload', async () => {
+  const fetcher = vi.fn(async()=>Response.json({ok:true,result:{message_id:321}}))
+  const api = new TelegramApi(fetcher as unknown as typeof fetch)
+  expect(await api.photo(credential.token,'456',{bytes:Buffer.from('x'),name:'a.png',mimeType:'image/png'},new AbortController().signal)).toBe(321)
 })
 

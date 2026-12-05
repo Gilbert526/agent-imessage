@@ -57,7 +57,10 @@ export async function sendApprovedMedia(ctx: Context, input: {
   }
   await input.flush()
   ensureCurrent()
-  const result = await input.deliver({ ...scope, callId: input.callId, kind: args.kind, media })
+  // Keep the workspace path with the payload: a later quote of this message can
+  // then name the file instead of describing it as "a picture".
+  const delivered = { ...media, relativePath: args.path.trim() }
+  const result = await input.deliver({ ...scope, callId: input.callId, kind: args.kind, media: delivered })
   // A Telegram voice sent from outside the inbox still goes out (after approval),
   // but the model should learn the free path for next time.
   const notes = [

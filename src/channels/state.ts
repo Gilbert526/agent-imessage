@@ -1,6 +1,9 @@
 /** One text message held while its image was still downloading. */
 export interface PendingSupplement { messageId: string; text: string }
 
+/** Telegram message id mapped to the workspace file it carried. */
+export interface MediaPath { messageId: string; path: string }
+
 /**
  * One inbound image still being fetched. Persisted with the route state so a
  * restart resumes the download and the texts ta sent meanwhile are not lost.
@@ -40,5 +43,10 @@ export interface RouteState {
   weixinContext?: string
   /** Images queued for download, oldest first; at most one downloads at a time. */
   pendingImages?: PendingImage[] | undefined
+  /**
+   * Recent media message ids (both directions) and their workspace files, so a
+   * quoted image or voice can be named instead of described generically.
+   */
+  mediaPaths?: MediaPath[] | undefined
 }
 export interface WeixinCredential { token: string; accountId: string; ownerUserId: string; baseUrl: string }

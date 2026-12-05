@@ -1,6 +1,6 @@
-import { rm } from 'node:fs/promises'
+import { readdir, rm } from 'node:fs/promises'
 import { join } from 'node:path'
-import type { PendingImage, RouteState } from '../channels/state.js'
+import type { MediaPath, PendingImage, RouteState } from '../channels/state.js'
 import type { RuntimeView, TelegramRetryReason } from '../types.js'
 import type { ChannelAdapter, ChannelMessage } from './types.js'
 import { TelegramApi, TelegramError, TELEGRAM_DOWNLOAD_LIMIT, supportsTelegramVoice } from './telegram-api.js'
@@ -86,6 +86,10 @@ const IMAGE_RETRY_MS = 3_000
 const IMAGE_RETRY_MAX_MS = 30_000
 /** Newest images buffered for one chat; older entries are settled first. */
 const MAX_PENDING_IMAGES = 8
+/** Recent media message ids kept for naming quoted files; older ones fall back. */
+const MAX_MEDIA_PATHS = 128
+/** Quoted text is context, not the message itself: keep it short. */
+const MAX_QUOTED_CHARS = 1000
 
 /**
  * One chat message per non-empty line, so a reply arrives as a short burst of
@@ -98,6 +102,12 @@ export function splitTelegramLines(text: string, limit = 4096, maxParts = MAX_LI
   const lines = trimmed.split(/\r?\n/).map(line => line.replace(/\s+$/u, '')).filter(line => line.trim().length > 0)
   if (lines.length > maxParts) return splitTelegramText(trimmed, limit)
   return lines.flatMap(line => line.length > limit ? splitTelegramText(line, limit) : line)
+}
+
+/** One quoted message kept readable but short. */
+function quotedExcerpt(text: string): string {
+  const trimmed = text.trim()
+  return trimmed.length > MAX_QUOTED_CHARS ? `${trimmed.slice(0, MAX_QUOTED_CHARS)}…` : trimmed
 }
 
 /** Typing-style gap before one part; ±5% jitter keeps an even pace readable. */
@@ -258,7 +268,7 @@ export class TelegramAdapter implements ChannelAdapter {
     }
   }
   /** Announce a media status, hold it through the transfer, then release. */
-  private async mediaPhase(action: string, signal: AbortSignal, timing: LogFields | undefined, run: () => Promise<void>): Promise<void> {
+  private async mediaPhase<Result>(action: string, signal: AbortSignal, timing: LogFields | undefined, run: () => Promise<Result>): Promise<Result> {
     const {token,ownerUserId} = this.credential
     const release = this.statuses.hold(action, signal)
     const announced = Date.now()
@@ -270,7 +280,9 @@ export class TelegramAdapter implements ChannelAdapter {
         AbortSignal.any([signal, AbortSignal.timeout(ANNOUNCE_TIMEOUT_MS)])).catch(()=>{})
       if (timing) timing.actionMs = Date.now() - announced
       const started = Date.now()
-      try { await run() } finally { if (timing) timing.uploadMs = Date.now() - started }
+      let result: Result
+      try { result = await run() } finally { if (timing) timing.uploadMs = Date.now() - started }
+      return result
     } finally { release() }
   }
   private message(id: string, text: string, signal: AbortSignal): ChannelMessage {
@@ -364,7 +376,10 @@ export class TelegramAdapter implements ChannelAdapter {
         return this.deliver('image', async () => {
           await this.outbound.enqueue({
             id: `${id}:image`, lane: 'normal', gapBefore: 0, signal: combined,
-            run: () => this.mediaPhase('upload_photo', combined, undefined, () => this.api.photo(token,ownerUserId,media,combined)),
+            run: async () => {
+              const sent = await this.mediaPhase('upload_photo', combined, undefined, () => this.api.photo(token,ownerUserId,media,combined))
+              this.rememberMediaPath(sent, media.relativePath)
+            },
           })
         })
       },
@@ -373,7 +388,10 @@ export class TelegramAdapter implements ChannelAdapter {
         return this.deliver('file', async () => {
           await this.outbound.enqueue({
             id: `${id}:file`, lane: 'normal', gapBefore: 0, signal: combined,
-            run: () => this.mediaPhase('upload_document', combined, undefined, () => this.api.file(token,ownerUserId,media,combined)),
+            run: async () => {
+              const sent = await this.mediaPhase('upload_document', combined, undefined, () => this.api.file(token,ownerUserId,media,combined))
+              this.rememberMediaPath(sent, media.relativePath)
+            },
           })
         })
       },
@@ -385,7 +403,10 @@ export class TelegramAdapter implements ChannelAdapter {
         return this.deliver('voice', async () => {
           await this.outbound.enqueue({
             id: `${id}:voice`, lane: 'normal', gapBefore: 0, signal: combined,
-            run: () => this.mediaPhase('upload_voice', combined, timing, () => this.api.voice(token,ownerUserId,media,combined)),
+            run: async () => {
+              const sent = await this.mediaPhase('upload_voice', combined, timing, () => this.api.voice(token,ownerUserId,media,combined))
+              this.rememberMediaPath(sent, media.relativePath)
+            },
           })
         }, timing)
       },
@@ -410,6 +431,67 @@ export class TelegramAdapter implements ChannelAdapter {
   }
   private get pendingImages(): PendingImage[] {
     return this.store.state.pendingImages ??= []
+  }
+  private get mediaPaths(): MediaPath[] {
+    return this.store.state.mediaPaths ??= []
+  }
+  /** Remember which workspace file one Telegram message carried. */
+  private rememberMediaPath(messageId: number | undefined, path: string | undefined): void {
+    if (messageId === undefined || path === undefined || path === '') return
+    const list = this.mediaPaths
+    const id = String(messageId)
+    const existing = list.findIndex(entry => entry.messageId === id)
+    if (existing >= 0) list.splice(existing, 1)
+    list.push({ messageId: id, path })
+    if (list.length > MAX_MEDIA_PATHS) list.splice(0, list.length - MAX_MEDIA_PATHS)
+    void this.persist().catch(() => {})
+  }
+  /** Context for a message that replies to an earlier one, quoted or not. */
+  private async quotedContext(raw: Record<string, unknown>): Promise<string> {
+    const reply = record(raw.reply_to_message)
+    if (Object.keys(reply).length === 0) return ''
+    const from = record(reply.from)
+    const date = typeof reply.date === 'number' ? new Date(reply.date * 1000) : undefined
+    const stamp = date === undefined ? '之前' : `在 ${date.toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'})}`
+    const lines = [`[ta 引用了${from.is_bot === true ? '你' : '自己'}${stamp}发的消息]`]
+    const quote = record(raw.quote)
+    const selected = typeof quote.text === 'string' ? quote.text : undefined
+    const full = typeof reply.text === 'string' ? reply.text : typeof reply.caption === 'string' ? reply.caption : undefined
+    const body = selected ?? full
+    if (body !== undefined && body.trim() !== '') lines.push(quotedExcerpt(body))
+    const media = await this.quotedMedia(reply)
+    if (media !== undefined) lines.push(media)
+    if (lines.length === 1) lines.push('（一条消息）')
+    return lines.join('\n')
+  }
+  /** Name the workspace file behind a quoted image or voice, when known. */
+  private async quotedMedia(reply: Record<string, unknown>): Promise<string | undefined> {
+    const document = record(reply.document)
+    const kind = Array.isArray(reply.photo) ? '图片'
+      : Object.keys(record(reply.voice)).length > 0 ? '语音'
+      : Object.keys(record(reply.video)).length > 0 || Object.keys(record(reply.video_note)).length > 0 ? '视频'
+      : Object.keys(record(reply.sticker)).length > 0 ? '贴纸'
+      : Object.keys(document).length > 0
+        ? (typeof document.mime_type === 'string' && document.mime_type.toLowerCase().startsWith('image/') ? '图片' : '文件')
+      : undefined
+    if (kind === undefined) return undefined
+    const messageId = typeof reply.message_id === 'number' ? reply.message_id : undefined
+    if (messageId === undefined) return `（一条${kind}，本地没有保存）`
+    const remembered = this.mediaPaths.find(entry => entry.messageId === String(messageId))?.path
+    const path = remembered ?? (kind === '图片' ? await this.findInboundImage(messageId) : undefined)
+    return path === undefined ? `（一条${kind}，本地没有保存）` : `（${kind}：${path}）`
+  }
+  /** Images downloaded before the map existed are still in the inbox. */
+  private async findInboundImage(messageId: number): Promise<string | undefined> {
+    if (this.images === undefined) return undefined
+    try {
+      const inbox = await ensureInbox(this.images.cwd)
+      if (inbox === undefined) return undefined
+      const name = (await readdir(inbox)).find(entry => entry.startsWith(`telegram-${messageId}.`))
+      return name === undefined ? undefined : `${INBOX_DIRNAME}/${name}`
+    } catch {
+      return undefined
+    }
   }
   /** The image ta's current lines belong to; a split image no longer holds text. */
   private heldImage(): PendingImage | undefined {
@@ -477,10 +559,12 @@ export class TelegramAdapter implements ChannelAdapter {
       await this.message(id,'',signal).send('这个渠道还没有配置工作区，图片暂时存不下来。')
       return
     }
+    const quoted = await this.quotedContext(raw)
     const pending: PendingImage = {
       messageId: String(messageId),
       fileId: image.fileId,
-      caption: typeof raw.caption === 'string' ? raw.caption : '',
+      caption: [quoted, typeof raw.caption === 'string' ? raw.caption : '']
+        .filter(part => part.trim() !== '').join('\n\n'),
       supplements: [],
       phase: 'downloading',
       splitInjected: false,
@@ -645,6 +729,7 @@ export class TelegramAdapter implements ChannelAdapter {
           if (!this.pendingImages.includes(pending)) return
           pending.path = `${INBOX_DIRNAME}/${name}`
           pending.digest = digest
+          this.rememberMediaPath(Number(pending.messageId), pending.path)
           if (pending.phase === 'split') {
             await this.persist()
             this.log('inbound-media', { bytes: progress.size, ms: Date.now() - started, attempt, digest })
@@ -796,9 +881,12 @@ export class TelegramAdapter implements ChannelAdapter {
             retryReason = 'telegram-admission'
             const id = `telegram:${raw.message_id}`
             if (typeof raw.text === 'string' && raw.text.trim()) {
+              // A command must stay a command; a quoted reply gains its context.
+              const quoted = raw.text.trim().startsWith('/') ? '' : await this.quotedContext(raw)
+              const text = quoted === '' ? raw.text : `${quoted}\n\n${raw.text}`
               // Lines ta sends while a photo downloads describe that photo: hold
               // them so the model reads one message instead of two turns.
-              if (!await this.holdText(id, raw.text, signal)) await this.admit(this.message(id, raw.text, signal), signal)
+              if (!await this.holdText(id, text, signal)) await this.admit(this.message(id, text, signal), signal)
             } else if (!this.store.state.seen.includes(id)) {
               const image = this.inboundImage(raw)
               if (image !== undefined) await this.beginImage(id, Number(raw.message_id), image, raw, signal)
