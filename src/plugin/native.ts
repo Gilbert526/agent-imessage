@@ -215,8 +215,14 @@ export class DshNativeHost implements NativeHost {
     const leaders = new Map<number, string>()
     const claimed = scoped.on('agent/inbox/claimed', payload => {
       if (payload.agent !== agent) return
-      // Every native claimant counts, including input from the host UI or scheduler.
-      if (!leaders.has(payload.turn)) leaders.set(payload.turn, payload.message.id)
+      // A queued delivery notice is context, not input: it must not claim the
+      // turn's leader slot. Claiming it first would hide the channel input
+      // from `owner()`, and every media tool call in that turn would answer
+      // "requires an active channel-owned turn".
+      const source = payload.message.source as { kind?: string; form?: string } | undefined
+      const notice = source?.kind === 'dsh-channels' && source.form === 'notice'
+      // Every other native claimant counts, including input from the host UI or scheduler.
+      if (!notice && !leaders.has(payload.turn)) leaders.set(payload.turn, payload.message.id)
       const input = pending.get(payload.message.id)
       if (input) {
         stopWatchdog(input)

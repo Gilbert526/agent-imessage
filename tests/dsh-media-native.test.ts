@@ -172,3 +172,18 @@ it('does not skip approval for a voices file on a non-Telegram channel', async (
   await f.call({}, { path: 'voices/note.ogg', kind: 'voice' })
   expect(f.request).toHaveBeenCalledOnce()
 })
+
+it('a delivery notice claimed before the input does not steal the turn', async () => {
+  const f = await fixture()
+  // A fresh turn whose first claimed message is the injected delivery notice,
+  // exactly like the L3 notice arriving with the next inbound message.
+  f.agent.followup.mockImplementationOnce((message: any) => {
+    f.session.append('turn/start', { turn: 2 })
+    f.agentCtx.emit('agent/inbox/claimed', { agent: f.agent, message: { id: 'notice-1', role: 'user', content: [{ type: 'text', text: '[通知] 一' }], source: { kind: 'dsh-channels', form: 'notice', summary: '一' } }, turn: 2 } as never)
+    f.agentCtx.emit('agent/inbox/claimed', { agent: f.agent, message, turn: 2 } as never)
+  })
+  const operation = f.native.submit('input2', 'send image', () => {}, undefined, f.send)
+  await operation.admitted
+  await expect(f.call()).resolves.toMatchObject({ delivery: 'sent' })
+})
+
