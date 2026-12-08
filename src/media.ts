@@ -10,6 +10,8 @@ export interface OutboundMediaPayload {
   name: string
   /** MIME type derived from the allowed extension set. */
   mimeType: string
+  /** Workspace-relative source path as the caller wrote it, for later quoting. */
+  relativePath?: string
 }
 
 /** Structural subset of the agent-composed fs service; opaque keys stay opaque. */

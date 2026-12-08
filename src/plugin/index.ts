@@ -42,11 +42,20 @@ const eventName = (message: string) =>
   message.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 63) || 'event'
 
 const mediaReceiptSchema = z.object({ callId: z.string(), name: z.string(), bytes: z.number().int().nonnegative(), mode: z.enum(['image', 'file', 'voice']), delivery: z.enum(['sending', 'sent', 'uncertain']) })
+const pendingImageSchema = z.object({
+  messageId: z.string(), fileId: z.string(), caption: z.string(),
+  supplements: z.array(z.object({ messageId: z.string(), text: z.string() })),
+  phase: z.enum(['downloading', 'ready', 'split', 'failed']),
+  splitInjected: z.boolean(), startedAt: z.number(),
+  softNoticeAt: z.number().optional(), receivedBytes: z.number().optional(), expectedBytes: z.number().optional(),
+  path: z.string().optional(), extension: z.string().optional(), digest: z.string().optional(), failure: z.string().optional(),
+})
+const mediaPathSchema = z.object({ messageId: z.string(), path: z.string() })
 const receiptSchema = z.object({ media: z.array(mediaReceiptSchema).max(32).optional(), id: z.string(), inputId: z.string(), sessionId: z.string(), delivery: z.enum(['pending', 'sending', 'sent', 'uncertain']), result: z.object({ text: z.string(), reason: z.string(), suppressed: z.boolean().optional() }).optional() })
 export const channelDomain = defineDomain({
   name: 'dsh_channels_v1', version: 1, tables: {
     bindings: domainTable(z.object({ scopeKey:z.string().regex(/^[a-f0-9]{64}$/).optional(),sessionId: z.string().optional(), receipts: z.array(receiptSchema), preferences:z.object({model:z.object({provider:z.string(),model:z.string()}).optional(),preset:z.string().optional()}).optional(), legacyIdentity: z.object({ key: z.string().regex(/^[a-f0-9]{64}$/), sessionIds: z.array(z.string()) }).optional() })),
-    adapters: domainTable(z.object({ seen: z.array(z.string()), legacySeen: z.array(z.string()).max(1024).optional(), channelCursor: z.string().optional(), weixinContext: z.string().optional() })),
+    adapters: domainTable(z.object({ seen: z.array(z.string()), legacySeen: z.array(z.string()).max(1024).optional(), channelCursor: z.string().optional(), weixinContext: z.string().optional(), pendingImages: z.array(pendingImageSchema).max(8).optional(), mediaPaths: z.array(mediaPathSchema).max(128).optional() })),
   }
 })
 
@@ -158,8 +167,8 @@ export async function apply(ctx: Context, config: Config | { bindings: Volatile<
       if (!secret) throw new BindingActivationError('credential-missing', 'Channel credential reference is not configured')
       const stored = adapterTable.get(key)
       const legacySeen = new Set(stored?.legacySeen ?? [])
-      const state: RouteState = { seen: [...(stored?.seen ?? [])], ...(stored?.channelCursor === undefined ? {} : { channelCursor: stored.channelCursor }), ...(stored?.weixinContext === undefined ? {} : { weixinContext: stored.weixinContext }) }
-      const store = { state, save: async () => { ensureActive(); await adapterTable.put(key, { seen: [...state.seen], legacySeen: [...legacySeen], ...(state.channelCursor === undefined ? {} : { channelCursor: state.channelCursor }), ...(state.weixinContext === undefined ? {} : { weixinContext: state.weixinContext }) }) } }
+      const state: RouteState = { seen: [...(stored?.seen ?? [])], ...(stored?.channelCursor === undefined ? {} : { channelCursor: stored.channelCursor }), ...(stored?.weixinContext === undefined ? {} : { weixinContext: stored.weixinContext }), ...(stored?.pendingImages === undefined ? {} : { pendingImages: stored.pendingImages }), ...(stored?.mediaPaths === undefined ? {} : { mediaPaths: stored.mediaPaths }) }
+      const store = { state, save: async () => { ensureActive(); await adapterTable.put(key, { seen: [...state.seen], legacySeen: [...legacySeen], ...(state.channelCursor === undefined ? {} : { channelCursor: state.channelCursor }), ...(state.weixinContext === undefined ? {} : { weixinContext: state.weixinContext }), ...(state.pendingImages === undefined ? {} : { pendingImages: state.pendingImages }), ...(state.mediaPaths === undefined ? {} : { mediaPaths: state.mediaPaths }) }) } }
       let recovery: Promise<void> | undefined
       const recover = () => recovery ??= bridge.recover(id => adapter!.scheduledMessage!(id, '')).catch(error => { recovery = undefined; throw new BindingActivationError('activation-failed', 'Channel recovery incomplete', { cause: error }) })
       // Message-level entries carry the binding (one binding owns one session)
@@ -201,7 +210,8 @@ export async function apply(ctx: Context, config: Config | { bindings: Volatile<
       } else if (c.kind === 'telegram') {
         const { TelegramAdapter } = await wait(import('../channels/telegram.js'))
         ensureActive()
-        adapter = new TelegramAdapter({ ...c, token: secret.value }, store, receive, onState, undefined, bindingLog)
+        adapter = new TelegramAdapter({ ...c, token: secret.value }, store, receive, onState, undefined, bindingLog,
+          { cwd: binding.cwd, notifyModel: (account, summary) => bridge.notice(account, summary) })
       } else if(c.kind==='qqbot') {
         const {QQBotAdapter}=await wait(import('../channels/qqbot.js'))
         ensureActive()

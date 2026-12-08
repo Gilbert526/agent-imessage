@@ -1,7 +1,10 @@
-import type { RouteState } from '../channels/state.js'
+import { readdir, rm } from 'node:fs/promises'
+import { join } from 'node:path'
+import type { MediaPath, PendingImage, RouteState } from '../channels/state.js'
 import type { RuntimeView, TelegramRetryReason } from '../types.js'
 import type { ChannelAdapter, ChannelMessage } from './types.js'
-import { TelegramApi, TelegramError, supportsTelegramVoice } from './telegram-api.js'
+import { TelegramApi, TelegramError, TELEGRAM_DOWNLOAD_LIMIT, supportsTelegramVoice } from './telegram-api.js'
+import { ensureInbox, finalizeDownload, imageExtension, imageFileName, sha256File, INBOX_DIRNAME } from './telegram-inbox.js'
 import { OutboundQueue } from './telegram-queue.js'
 import { pause, record } from './weixin-api.js'
 import { approvalStatus, APPROVAL_STATUS_RESERVE } from './approval.js'
@@ -56,6 +59,39 @@ const SLOW_BUBBLE_MS = 5_000
 const RETRY_MARK = '本条消息重试发出'
 
 /**
+ * Inbound image tuning. A download may outlive the polling loop, so the
+ * adapter keeps the bytes, the queued texts and the notices in the route state.
+ */
+export interface TelegramImageOptions {
+  /** Bound workspace where `inbox/` lives; without it images cannot be kept. */
+  cwd: string
+  /** Queue a model-facing note when a split image finally lands. */
+  notifyModel?: (account: string, summary: string) => void
+  softNoticeMs?: number
+  splitMs?: number
+  giveUpMs?: number
+  /** Attempts in one download round before backing off. */
+  attempts?: number
+}
+
+/** A photo that has not landed after this long gets one quiet "still working" note. */
+const IMAGE_SOFT_NOTICE_MS = 12_000
+/** Held texts are released even while the image keeps downloading after this long. */
+const IMAGE_SPLIT_MS = 90_000
+/** A download that never completes is abandoned after this long. */
+const IMAGE_GIVE_UP_MS = 10 * 60_000
+/** Attempts in one download round before backing off. */
+const IMAGE_ATTEMPTS = 2
+const IMAGE_RETRY_MS = 3_000
+const IMAGE_RETRY_MAX_MS = 30_000
+/** Newest images buffered for one chat; older entries are settled first. */
+const MAX_PENDING_IMAGES = 8
+/** Recent media message ids kept for naming quoted files; older ones fall back. */
+const MAX_MEDIA_PATHS = 128
+/** Quoted text is context, not the message itself: keep it short. */
+const MAX_QUOTED_CHARS = 1000
+
+/**
  * One chat message per non-empty line, so a reply arrives as a short burst of
  * bubbles. Over MAX_LINE_PARTS lines the text is not split by line at all and
  * falls back to the 4096-character chunker.
@@ -66,6 +102,12 @@ export function splitTelegramLines(text: string, limit = 4096, maxParts = MAX_LI
   const lines = trimmed.split(/\r?\n/).map(line => line.replace(/\s+$/u, '')).filter(line => line.trim().length > 0)
   if (lines.length > maxParts) return splitTelegramText(trimmed, limit)
   return lines.flatMap(line => line.length > limit ? splitTelegramText(line, limit) : line)
+}
+
+/** One quoted message kept readable but short. */
+function quotedExcerpt(text: string): string {
+  const trimmed = text.trim()
+  return trimmed.length > MAX_QUOTED_CHARS ? `${trimmed.slice(0, MAX_QUOTED_CHARS)}…` : trimmed
 }
 
 /** Typing-style gap before one part; ±5% jitter keeps an even pace readable. */
@@ -152,12 +194,17 @@ export class TelegramAdapter implements ChannelAdapter {
   private stopping: Promise<void> | undefined
   private readonly statuses: ChatActionKeeper
   private readonly outbound: OutboundQueue
+  private imageWorker: Promise<void> | undefined
+  private readonly imageTimers = new Map<string, { soft?: ReturnType<typeof setTimeout>; split?: ReturnType<typeof setTimeout> }>()
+  /** Route-state writes from the poll loop and the image worker never interleave. */
+  private saveChain: Promise<void> = Promise.resolve()
   constructor(private readonly credential: TelegramCredential,
     private readonly store: {state: RouteState; save(): Promise<void>},
     private readonly onMessage: (message: ChannelMessage) => Promise<void>,
     private readonly onState: (state: RuntimeView) => void,
     private readonly api = new TelegramApi(),
-    private readonly log: LogEvent = () => {}) {
+    private readonly log: LogEvent = () => {},
+    private readonly images?: TelegramImageOptions) {
     // One status line and one outbound order per bot: a private DM is one place.
     this.statuses = new ChatActionKeeper((action, signal) =>
       this.api.request(credential.token,'sendChatAction',{chat_id:credential.ownerUserId,action},signal))
@@ -181,11 +228,17 @@ export class TelegramAdapter implements ChannelAdapter {
       // controller lets a later start() really try again instead of returning.
       if (this.controller === controller) this.controller = undefined
     })
+    // Pick up what the previous process left: a finished file gets admitted,
+    // a partial one resumes from its `.part` bytes.
+    this.resumeImages(controller.signal)
   }
   stop(): Promise<void> {
     if (this.stopping) return this.stopping
     this.log('stop')
     this.controller?.abort(); this.controller = undefined
+    // Nothing queued survives a stop: pending image timers die with it, and an
+    // in-flight download keeps its `.part` for the next start to resume.
+    this.clearImageTimers()
     // Nothing queued survives a stop: every pending item is rejected, and the
     // one in flight fails through its own abort signal.
     this.outbound.cancel(new Error('Telegram is not connected'))
@@ -215,7 +268,7 @@ export class TelegramAdapter implements ChannelAdapter {
     }
   }
   /** Announce a media status, hold it through the transfer, then release. */
-  private async mediaPhase(action: string, signal: AbortSignal, timing: LogFields | undefined, run: () => Promise<void>): Promise<void> {
+  private async mediaPhase<Result>(action: string, signal: AbortSignal, timing: LogFields | undefined, run: () => Promise<Result>): Promise<Result> {
     const {token,ownerUserId} = this.credential
     const release = this.statuses.hold(action, signal)
     const announced = Date.now()
@@ -227,7 +280,9 @@ export class TelegramAdapter implements ChannelAdapter {
         AbortSignal.any([signal, AbortSignal.timeout(ANNOUNCE_TIMEOUT_MS)])).catch(()=>{})
       if (timing) timing.actionMs = Date.now() - announced
       const started = Date.now()
-      try { await run() } finally { if (timing) timing.uploadMs = Date.now() - started }
+      let result: Result
+      try { result = await run() } finally { if (timing) timing.uploadMs = Date.now() - started }
+      return result
     } finally { release() }
   }
   private message(id: string, text: string, signal: AbortSignal): ChannelMessage {
@@ -321,7 +376,10 @@ export class TelegramAdapter implements ChannelAdapter {
         return this.deliver('image', async () => {
           await this.outbound.enqueue({
             id: `${id}:image`, lane: 'normal', gapBefore: 0, signal: combined,
-            run: () => this.mediaPhase('upload_photo', combined, undefined, () => this.api.photo(token,ownerUserId,media,combined)),
+            run: async () => {
+              const sent = await this.mediaPhase('upload_photo', combined, undefined, () => this.api.photo(token,ownerUserId,media,combined))
+              this.rememberMediaPath(sent, media.relativePath)
+            },
           })
         })
       },
@@ -330,7 +388,10 @@ export class TelegramAdapter implements ChannelAdapter {
         return this.deliver('file', async () => {
           await this.outbound.enqueue({
             id: `${id}:file`, lane: 'normal', gapBefore: 0, signal: combined,
-            run: () => this.mediaPhase('upload_document', combined, undefined, () => this.api.file(token,ownerUserId,media,combined)),
+            run: async () => {
+              const sent = await this.mediaPhase('upload_document', combined, undefined, () => this.api.file(token,ownerUserId,media,combined))
+              this.rememberMediaPath(sent, media.relativePath)
+            },
           })
         })
       },
@@ -342,7 +403,10 @@ export class TelegramAdapter implements ChannelAdapter {
         return this.deliver('voice', async () => {
           await this.outbound.enqueue({
             id: `${id}:voice`, lane: 'normal', gapBefore: 0, signal: combined,
-            run: () => this.mediaPhase('upload_voice', combined, timing, () => this.api.voice(token,ownerUserId,media,combined)),
+            run: async () => {
+              const sent = await this.mediaPhase('upload_voice', combined, timing, () => this.api.voice(token,ownerUserId,media,combined))
+              this.rememberMediaPath(sent, media.relativePath)
+            },
           })
         }, timing)
       },
@@ -352,6 +416,395 @@ export class TelegramAdapter implements ChannelAdapter {
         const release = this.statuses.hold('typing', signal, true)
         try { return await callback() } finally { release() }
       },
+    }
+  }
+  /** Route-state writes are chained so the poll loop and the image worker never interleave. */
+  private persist(): Promise<void> {
+    const next = this.saveChain.then(() => this.store.save())
+    this.saveChain = next.catch(() => {})
+    return next
+  }
+  private markSeen(id: string): void {
+    if (this.store.state.seen.includes(id)) return
+    this.store.state.seen.push(id)
+    this.store.state.seen = this.store.state.seen.slice(-1024)
+  }
+  private get pendingImages(): PendingImage[] {
+    return this.store.state.pendingImages ??= []
+  }
+  private get mediaPaths(): MediaPath[] {
+    return this.store.state.mediaPaths ??= []
+  }
+  /** Remember which workspace file one Telegram message carried. */
+  private rememberMediaPath(messageId: number | undefined, path: string | undefined): void {
+    if (messageId === undefined || path === undefined || path === '') return
+    const list = this.mediaPaths
+    const id = String(messageId)
+    const existing = list.findIndex(entry => entry.messageId === id)
+    if (existing >= 0) list.splice(existing, 1)
+    list.push({ messageId: id, path })
+    if (list.length > MAX_MEDIA_PATHS) list.splice(0, list.length - MAX_MEDIA_PATHS)
+    void this.persist().catch(() => {})
+  }
+  /** Context for a message that replies to an earlier one, quoted or not. */
+  private async quotedContext(raw: Record<string, unknown>): Promise<string> {
+    const reply = record(raw.reply_to_message)
+    if (Object.keys(reply).length === 0) return ''
+    const from = record(reply.from)
+    const date = typeof reply.date === 'number' ? new Date(reply.date * 1000) : undefined
+    const stamp = date === undefined ? '之前' : `在 ${date.toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'})}`
+    const lines = [`[ta 引用了${from.is_bot === true ? '你' : '自己'}${stamp}发的消息]`]
+    const quote = record(raw.quote)
+    const selected = typeof quote.text === 'string' ? quote.text : undefined
+    const full = typeof reply.text === 'string' ? reply.text : typeof reply.caption === 'string' ? reply.caption : undefined
+    const body = selected ?? full
+    if (body !== undefined && body.trim() !== '') lines.push(quotedExcerpt(body))
+    const media = await this.quotedMedia(reply)
+    if (media !== undefined) lines.push(media)
+    if (lines.length === 1) lines.push('（一条消息）')
+    return lines.join('\n')
+  }
+  /** Name the workspace file behind a quoted image or voice, when known. */
+  private async quotedMedia(reply: Record<string, unknown>): Promise<string | undefined> {
+    const document = record(reply.document)
+    const kind = Array.isArray(reply.photo) ? '图片'
+      : Object.keys(record(reply.voice)).length > 0 ? '语音'
+      : Object.keys(record(reply.video)).length > 0 || Object.keys(record(reply.video_note)).length > 0 ? '视频'
+      : Object.keys(record(reply.sticker)).length > 0 ? '贴纸'
+      : Object.keys(document).length > 0
+        ? (typeof document.mime_type === 'string' && document.mime_type.toLowerCase().startsWith('image/') ? '图片' : '文件')
+      : undefined
+    if (kind === undefined) return undefined
+    const messageId = typeof reply.message_id === 'number' ? reply.message_id : undefined
+    if (messageId === undefined) return `（一条${kind}，本地没有保存）`
+    const remembered = this.mediaPaths.find(entry => entry.messageId === String(messageId))?.path
+    const path = remembered ?? (kind === '图片' ? await this.findInboundImage(messageId) : undefined)
+    return path === undefined ? `（一条${kind}，本地没有保存）` : `（${kind}：${path}）`
+  }
+  /** Images downloaded before the map existed are still in the inbox. */
+  private async findInboundImage(messageId: number): Promise<string | undefined> {
+    if (this.images === undefined) return undefined
+    try {
+      const inbox = await ensureInbox(this.images.cwd)
+      if (inbox === undefined) return undefined
+      const name = (await readdir(inbox)).find(entry => entry.startsWith(`telegram-${messageId}.`))
+      return name === undefined ? undefined : `${INBOX_DIRNAME}/${name}`
+    } catch {
+      return undefined
+    }
+  }
+  /** The image ta's current lines belong to; a split image no longer holds text. */
+  private heldImage(): PendingImage | undefined {
+    for (let index = this.pendingImages.length - 1; index >= 0; index -= 1) {
+      const pending = this.pendingImages[index]!
+      if (pending.phase === 'downloading') return pending
+    }
+    return undefined
+  }
+  /**
+   * Hold one text line while an image downloads. Returns true when the line was
+   * buffered; commands always pass through so /cancel stays responsive.
+   */
+  private async holdText(id: string, text: string, signal: AbortSignal): Promise<boolean> {
+    const command = text.trim()
+    if (command.startsWith('/')) {
+      if (command === '/cancel' || command === '/stop') await this.abandonImages()
+      return false
+    }
+    const pending = this.heldImage()
+    if (pending === undefined) return false
+    if (!pending.supplements.some(entry => entry.messageId === id)) {
+      pending.supplements.push({ messageId: id, text })
+      await this.persist()
+    }
+    return true
+  }
+  /** Stop buffering and downloading; a command asked for it. */
+  private async abandonImages(): Promise<void> {
+    if (this.pendingImages.length === 0) return
+    this.clearImageTimers()
+    this.store.state.pendingImages = []
+    await this.persist().catch(() => {})
+  }
+  /** The image in one update, at its largest size, or undefined for other media. */
+  private inboundImage(raw: Record<string, unknown>): { fileId: string; extension?: string } | undefined {
+    if (Array.isArray(raw.photo)) {
+      let best: Record<string, unknown> | undefined
+      let bestScore = -1
+      for (const candidate of raw.photo) {
+        const entry = record(candidate)
+        if (typeof entry.file_id !== 'string' || entry.file_id === '') continue
+        const score = typeof entry.file_size === 'number' && Number.isFinite(entry.file_size)
+          ? entry.file_size
+          : (Number(entry.width) || 0) * (Number(entry.height) || 0)
+        if (score > bestScore) { best = entry; bestScore = score }
+      }
+      if (best !== undefined) return { fileId: best.file_id as string }
+    }
+    const document = record(raw.document)
+    // An animation also carries `document`; it is not a still image.
+    if (raw.animation === undefined && typeof document.file_id === 'string' && document.file_id !== ''
+      && typeof document.mime_type === 'string' && document.mime_type.toLowerCase().startsWith('image/')) {
+      const extension = imageExtension([typeof document.file_name === 'string' ? document.file_name : undefined, document.mime_type])
+      return extension === undefined ? { fileId: document.file_id } : { fileId: document.file_id, extension }
+    }
+    return undefined
+  }
+  /** Queue one image; its download runs in the background while polling continues. */
+  private async beginImage(id: string, messageId: number, image: { fileId: string; extension?: string }, raw: Record<string, unknown>, signal: AbortSignal): Promise<void> {
+    // A replayed update must not queue the same image twice.
+    if (this.pendingImages.some(entry => entry.messageId === String(messageId))) return
+    if (this.images === undefined) {
+      this.markSeen(id)
+      await this.message(id,'',signal).send('这个渠道还没有配置工作区，图片暂时存不下来。')
+      return
+    }
+    const quoted = await this.quotedContext(raw)
+    const pending: PendingImage = {
+      messageId: String(messageId),
+      fileId: image.fileId,
+      caption: [quoted, typeof raw.caption === 'string' ? raw.caption : '']
+        .filter(part => part.trim() !== '').join('\n\n'),
+      supplements: [],
+      phase: 'downloading',
+      splitInjected: false,
+      startedAt: Date.now(),
+      ...(image.extension === undefined ? {} : { extension: image.extension }),
+    }
+    this.markSeen(id)
+    const list = this.pendingImages
+    list.push(pending)
+    if (list.length > MAX_PENDING_IMAGES) list.splice(0, list.length - MAX_PENDING_IMAGES)
+    this.armImageTimers(signal)
+    await this.persist()
+    this.ensureImageWorker(signal)
+  }
+  private armImageTimers(signal: AbortSignal): void {
+    const now = Date.now()
+    for (const pending of this.pendingImages) {
+      if (pending.phase !== 'downloading' || this.imageTimers.has(pending.messageId)) continue
+      const softAt = pending.startedAt + (this.images?.softNoticeMs ?? IMAGE_SOFT_NOTICE_MS)
+      const splitAt = pending.startedAt + (this.images?.splitMs ?? IMAGE_SPLIT_MS)
+      const soft = setTimeout(() => { void this.sendSlowNotice(pending, signal) }, Math.max(0, softAt - now))
+      const split = setTimeout(() => { void this.splitImage(pending, signal) }, Math.max(0, splitAt - now))
+      soft.unref?.(); split.unref?.()
+      this.imageTimers.set(pending.messageId, { soft, split })
+    }
+  }
+  private clearImageTimer(messageId: string): void {
+    const timers = this.imageTimers.get(messageId)
+    if (timers === undefined) return
+    if (timers.soft !== undefined) clearTimeout(timers.soft)
+    if (timers.split !== undefined) clearTimeout(timers.split)
+    this.imageTimers.delete(messageId)
+  }
+  private clearImageTimers(): void {
+    for (const messageId of [...this.imageTimers.keys()]) this.clearImageTimer(messageId)
+  }
+  /** One quiet status line; best effort and never part of delivery accounting. */
+  private async sendNotice(text: string, signal?: AbortSignal): Promise<void> {
+    const base = signal ?? this.controller?.signal
+    const timeout = AbortSignal.timeout(10_000)
+    const combined = base === undefined ? timeout : AbortSignal.any([base, timeout])
+    try {
+      await this.api.request(this.credential.token, 'sendMessage', {
+        chat_id: this.credential.ownerUserId, text: `<i>${escapeTelegramHtml(text)}</i>`, parse_mode: 'HTML',
+      }, combined)
+    } catch {
+      // A notice is a courtesy; the download itself must not depend on it.
+    }
+  }
+  private async sendSlowNotice(pending: PendingImage, signal: AbortSignal): Promise<void> {
+    if (!this.pendingImages.includes(pending) || pending.phase !== 'downloading' || pending.softNoticeAt !== undefined) return
+    pending.softNoticeAt = Date.now()
+    await this.persist().catch(() => {})
+    await this.sendNotice('图片收到啦，网有点慢，还在下载，稍等一会儿～', signal)
+  }
+  /** Caption and held lines in ta's own order, with an optional trailing hint. */
+  private heldText(pending: PendingImage, hint?: string): string {
+    return [pending.caption, ...pending.supplements.map(entry => entry.text), ...(hint === undefined ? [] : [hint])]
+      .filter(line => line.trim() !== '').join('\n')
+  }
+  /**
+   * Release the held text at the split deadline so ta is not left waiting on a
+   * slow image. The download keeps going and announces the file when it lands.
+   */
+  private async splitImage(pending: PendingImage, signal: AbortSignal): Promise<void> {
+    if (!this.pendingImages.includes(pending) || pending.phase !== 'downloading') return
+    pending.phase = 'split'
+    await this.persist().catch(() => {})
+    pending.splitInjected = await this.injectHeldText(pending, '[图片还在下载（网络慢），先按文字处理；下好之后再告诉你]', signal)
+    await this.persist().catch(() => {})
+    await this.sendNotice('图片还在下载，我先把文字处理啦～', signal)
+    this.clearImageTimer(pending.messageId)
+  }
+  private async injectHeldText(pending: PendingImage, hint: string | undefined, signal: AbortSignal): Promise<boolean> {
+    const text = this.heldText(pending, hint)
+    if (text === '') return true
+    try {
+      await this.admit(this.imageMessage(pending, text, false), signal)
+      return true
+    } catch (error) {
+      if (!signal.aborted) this.log('inbound-media-admit-failed', { error: sanitizeDetail(error) })
+      return false
+    }
+  }
+  private ensureImageWorker(signal: AbortSignal): void {
+    if (this.imageWorker !== undefined) return
+    this.imageWorker = this.runImageQueue(signal).finally(() => {
+      this.imageWorker = undefined
+      // An image queued during the worker's last step still needs a worker; a
+      // stop() leaves the queue for the next start, so only a live signal counts.
+      const current = this.controller?.signal
+      if (this.pendingImages.length > 0 && current !== undefined && !current.aborted) this.ensureImageWorker(current)
+    })
+    void this.imageWorker.catch(error => {
+      if (!signal.aborted) this.log('inbound-media-failed', { error: sanitizeDetail(error) })
+    })
+  }
+  private async runImageQueue(signal: AbortSignal): Promise<void> {
+    for (;;) {
+      signal.throwIfAborted()
+      const pending = this.pendingImages[0]
+      if (pending === undefined) return
+      if (pending.phase === 'ready') { await this.admitReady(pending, signal); continue }
+      if (pending.phase === 'failed') { await this.finishFailed(pending, signal); continue }
+      await this.downloadImage(pending, signal)
+    }
+  }
+  /** Admit the finished image together with caption and held lines: one event. */
+  private async admitReady(pending: PendingImage, signal: AbortSignal): Promise<void> {
+    try {
+      await this.admit(this.imageMessage(pending, this.heldText(pending), true), signal)
+    } catch (error) {
+      if (signal.aborted) throw error
+      this.log('inbound-media-admit-failed', { error: sanitizeDetail(error) })
+    }
+    this.removePending(pending)
+    await this.persist().catch(() => {})
+  }
+  /** Release whatever text was held, then tell ta the image never arrived. */
+  private async finishFailed(pending: PendingImage, signal: AbortSignal): Promise<void> {
+    if (!pending.splitInjected) {
+      pending.splitInjected = await this.injectHeldText(pending, '[图片没下载下来，先按文字处理；可以再发一次]', signal)
+      await this.persist().catch(() => {})
+    }
+    await this.sendNotice('图片没下载下来，再发一次试试～', signal)
+    this.removePending(pending)
+    await this.persist().catch(() => {})
+  }
+  private async downloadImage(pending: PendingImage, signal: AbortSignal): Promise<void> {
+    const options = this.images
+    if (options === undefined) { await this.failImage(pending, 'workspace-missing'); return }
+    const inbox = await ensureInbox(options.cwd)
+    if (inbox === undefined) { await this.failImage(pending, 'inbox-unavailable'); return }
+    const attempts = Math.max(1, options.attempts ?? IMAGE_ATTEMPTS)
+    const giveUpAt = pending.startedAt + (options.giveUpMs ?? IMAGE_GIVE_UP_MS)
+    let round = 0
+    for (;;) {
+      signal.throwIfAborted()
+      for (let attempt = 1; attempt <= attempts; attempt += 1) {
+        let part: string | undefined
+        try {
+          const started = Date.now()
+          const file = await this.api.getFile(this.credential.token, pending.fileId, signal)
+          if (file.fileSize !== undefined) pending.expectedBytes = file.fileSize
+          if (pending.expectedBytes !== undefined && pending.expectedBytes > TELEGRAM_DOWNLOAD_LIMIT) {
+            await this.failImage(pending, 'too-large')
+            return
+          }
+          const extension = pending.extension ?? imageExtension([file.filePath]) ?? 'jpg'
+          const name = imageFileName(pending.messageId, extension)
+          const target = join(inbox, name)
+          part = `${target}.part`
+          const progress = await this.api.download(this.credential.token, file.filePath, part, signal)
+          const expected = pending.expectedBytes ?? progress.total
+          pending.receivedBytes = progress.size
+          if (progress.size === 0 || (expected !== undefined && progress.size !== expected)) throw new TelegramError(0)
+          // A cancelled image must not leave a fresh file behind.
+          if (!this.pendingImages.includes(pending)) { await rm(part, { force: true }).catch(() => {}); return }
+          const digest = await sha256File(part)
+          await finalizeDownload(part, target)
+          part = undefined
+          if (!this.pendingImages.includes(pending)) return
+          pending.path = `${INBOX_DIRNAME}/${name}`
+          pending.digest = digest
+          this.rememberMediaPath(Number(pending.messageId), pending.path)
+          if (pending.phase === 'split') {
+            await this.persist()
+            this.log('inbound-media', { bytes: progress.size, ms: Date.now() - started, attempt, digest })
+            await this.announceLateImage(pending, signal)
+            this.removePending(pending)
+            await this.persist()
+            return
+          }
+          pending.phase = 'ready'
+          await this.persist()
+          this.log('inbound-media', { bytes: progress.size, ms: Date.now() - started, attempt, digest })
+          return
+        } catch (error) {
+          if (signal.aborted) throw error
+          const code = error instanceof TelegramError ? error.code : 0
+          if (code === 413) { await this.failImage(pending, 'too-large'); return }
+          if (code === 400 || code === 403 || code === 404) { await this.failImage(pending, `http-${code}`); return }
+          // A 416 means the kept partial already covers the file, so restart it.
+          if (code === 416 && part !== undefined) await rm(part, { force: true }).catch(() => {})
+          this.log('inbound-media-retry', { code, attempt, round })
+        }
+      }
+      const wait = Math.min(IMAGE_RETRY_MAX_MS, IMAGE_RETRY_MS * 2 ** round)
+      if (Date.now() + wait >= giveUpAt) { await this.failImage(pending, 'timeout'); return }
+      round += 1
+      await pause(signal, wait)
+    }
+  }
+  /** A split image finally landed: tell ta, and leave a note for the model. */
+  private async announceLateImage(pending: PendingImage, signal: AbortSignal): Promise<void> {
+    const time = new Date(pending.startedAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
+    await this.sendNotice(`${time} 发的那张图下好啦，现在能看了～`, signal)
+    try {
+      this.images?.notifyModel?.(
+        `[通知] ta 在 ${time} 发了一张图片，现在已经下载到 ${pending.path}；需要看内容时请调用 read_image。`,
+        `图片已就绪：${pending.path}`,
+      )
+    } catch {
+      // The model-side note is best effort; the file and the owner notice stand.
+    }
+  }
+  private async failImage(pending: PendingImage, reason: string): Promise<void> {
+    pending.phase = 'failed'
+    pending.failure = reason
+    this.clearImageTimer(pending.messageId)
+    await this.persist().catch(() => {})
+    this.log('inbound-media-failed', { reason })
+  }
+  private removePending(pending: PendingImage): void {
+    const list = this.pendingImages
+    const index = list.indexOf(pending)
+    if (index >= 0) list.splice(index, 1)
+    this.clearImageTimer(pending.messageId)
+  }
+  private imageMessage(pending: PendingImage, text: string, withAttachment: boolean): ChannelMessage {
+    const signal = this.controller?.signal
+    if (signal === undefined) throw new Error('Telegram is not connected')
+    const message = this.message(`telegram:${pending.messageId}`, text, signal)
+    return withAttachment && pending.path !== undefined
+      ? { ...message, attachments: [{ kind: 'image', path: pending.path }] }
+      : message
+  }
+  /** Pick up whatever the previous process left behind. */
+  private resumeImages(signal: AbortSignal): void {
+    if (this.pendingImages.length === 0) return
+    void this.resumeSplitText(signal)
+    this.armImageTimers(signal)
+    this.ensureImageWorker(signal)
+  }
+  /** A split that died between phase and injection still owes ta its held text. */
+  private async resumeSplitText(signal: AbortSignal): Promise<void> {
+    for (const pending of [...this.pendingImages]) {
+      if (pending.phase !== 'split' || pending.splitInjected) continue
+      pending.splitInjected = await this.injectHeldText(pending, '[图片还在下载（网络慢），先按文字处理；下好之后再告诉你]', signal)
+      await this.persist().catch(() => {})
     }
   }
   private async admit(message: ChannelMessage, signal: AbortSignal) {
@@ -428,15 +881,27 @@ export class TelegramAdapter implements ChannelAdapter {
             retryReason = 'telegram-admission'
             const id = `telegram:${raw.message_id}`
             if (typeof raw.text === 'string' && raw.text.trim()) {
-              await this.admit(this.message(id, raw.text, signal), signal)
-            } else if (['photo','voice','audio','document','video','sticker','animation','video_note'].some(key=>key in raw) && !this.store.state.seen.includes(id)) {
-              await this.message(id,'',signal).send('目前支持文字任务和文件回传；请将图片、语音或文件中的任务改为文字发送。')
-              this.store.state.seen.push(id); this.store.state.seen = this.store.state.seen.slice(-1024)
+              // A command must stay a command; a quoted reply gains its context.
+              const quoted = raw.text.trim().startsWith('/') ? '' : await this.quotedContext(raw)
+              const text = quoted === '' ? raw.text : `${quoted}\n\n${raw.text}`
+              // Lines ta sends while a photo downloads describe that photo: hold
+              // them so the model reads one message instead of two turns.
+              if (!await this.holdText(id, text, signal)) await this.admit(this.message(id, text, signal), signal)
+            } else if (!this.store.state.seen.includes(id)) {
+              const image = this.inboundImage(raw)
+              if (image !== undefined) await this.beginImage(id, Number(raw.message_id), image, raw, signal)
+              else if (Array.isArray(raw.photo)) {
+                await this.message(id,'',signal).send('这张图没拿到文件信息，再发一次试试。')
+                this.markSeen(id)
+              } else if (['photo','voice','audio','document','video','sticker','animation','video_note'].some(key=>key in raw)) {
+                await this.message(id,'',signal).send('目前只支持文字和图片；语音、视频、贴纸等请改用文字或截图发送。')
+                this.markSeen(id)
+              }
             }
           }
           retryReason = 'telegram-checkpoint'
           this.store.state.channelCursor = String(Number(update.update_id)+1)
-          await this.store.save()
+          await this.persist()
         }
         await pause(signal,250)
       } catch (error) {

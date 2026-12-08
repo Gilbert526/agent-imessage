@@ -1,3 +1,4 @@
+import { open, rm, stat } from 'node:fs/promises'
 import type { OutboundMediaPayload } from '../media.js'
 import { record } from './weixin-api.js'
 import { oggOpusDuration } from './ogg-opus.js'
@@ -30,6 +31,11 @@ export function supportsTelegramVoice(media: OutboundMediaPayload): boolean {
 export class TelegramError extends Error {
   constructor(readonly code: number, readonly retryAfter = 0, readonly transportCode?: string) { super('Telegram request failed') }
 }
+/** The id of the message a send method just created, when the response has one. */
+function sentMessageId(result: Record<string, unknown>): number | undefined {
+  const id = result.message_id
+  return typeof id === 'number' && Number.isSafeInteger(id) ? id : undefined
+}
 /** The stable network code behind a fetch failure; provider text is never kept. */
 function transportCodeOf(error: unknown): string | undefined {
   for (const candidate of [error, (error as { cause?: unknown } | null)?.cause]) {
@@ -42,6 +48,15 @@ function transportCodeOf(error: unknown): string | undefined {
 const REQUEST_TIMEOUT_MS = 40_000
 /** Bots may upload up to 50 MB per file; a slow link can legitimately take longer than a text call. */
 const UPLOAD_TIMEOUT_MS = 120_000
+/** Bots may download files of up to 20 MB; a larger file cannot be fetched at all. */
+export const TELEGRAM_DOWNLOAD_LIMIT = 20 * 1024 * 1024
+/** One transfer attempt; the link stays valid for an hour, but a stuck socket must not hang it. */
+const DOWNLOAD_TIMEOUT_MS = 40_000
+
+/** One resolved file descriptor, ready for the file endpoint. */
+export interface TelegramFile { filePath: string; fileSize?: number }
+/** What one download attempt left in the partial file. */
+export interface DownloadProgress { size: number; total?: number; restarted: boolean }
 
 /** Fixed origin, bounded responses and sanitized errors: token URLs never escape. */
 export class TelegramApi {
@@ -78,24 +93,129 @@ export class TelegramApi {
       throw new TelegramError(0, 0, transportCodeOf(error))
     }
   }
-  async photo(token: string, chat: string, media: OutboundMediaPayload, signal: AbortSignal) {
+  async photo(token: string, chat: string, media: OutboundMediaPayload, signal: AbortSignal): Promise<number | undefined> {
     const body = new FormData()
     body.set('chat_id',chat)
     body.set('photo',new Blob([new Uint8Array(media.bytes)],{type:media.mimeType}),media.name)
-    await this.request(token,'sendPhoto',body,signal,UPLOAD_TIMEOUT_MS)
+    return sentMessageId(record(await this.request(token,'sendPhoto',body,signal,UPLOAD_TIMEOUT_MS)))
   }
-  async voice(token: string, chat: string, media: OutboundMediaPayload, signal: AbortSignal) {
+  async voice(token: string, chat: string, media: OutboundMediaPayload, signal: AbortSignal): Promise<number | undefined> {
     signal.throwIfAborted()
     if (!supportsTelegramVoice(media)) throw new Error('Telegram native voice requires Ogg Opus, MP3 or M4A; use file delivery for incompatible audio')
     const body = new FormData()
     body.set('chat_id',chat)
     body.set('voice',new Blob([new Uint8Array(media.bytes)],{type:media.mimeType}),media.name)
-    await this.request(token,'sendVoice',body,signal,UPLOAD_TIMEOUT_MS)
+    return sentMessageId(record(await this.request(token,'sendVoice',body,signal,UPLOAD_TIMEOUT_MS)))
   }
-  async file(token: string, chat: string, media: OutboundMediaPayload, signal: AbortSignal) {
+  async file(token: string, chat: string, media: OutboundMediaPayload, signal: AbortSignal): Promise<number | undefined> {
     const body = new FormData()
     body.set('chat_id',chat)
     body.set('document',new Blob([new Uint8Array(media.bytes)],{type:media.mimeType}),media.name)
-    await this.request(token,'sendDocument',body,signal,UPLOAD_TIMEOUT_MS)
+    return sentMessageId(record(await this.request(token,'sendDocument',body,signal,UPLOAD_TIMEOUT_MS)))
   }
+  /** Resolve one file id to the path served by the Bot API file endpoint. */
+  async getFile(token: string, fileId: string, signal: AbortSignal): Promise<TelegramFile> {
+    const result = record(await this.request(token, 'getFile', { file_id: fileId }, signal))
+    const filePath = result.file_path
+    // Segment-safe: the path goes into a URL, and '.'/'..' or emptiness would
+    // let a malformed response address something other than one file.
+    if (typeof filePath !== 'string' || filePath.length === 0 || /[\\\0]/.test(filePath)
+      || filePath.split('/').some(segment => segment === '' || segment === '.' || segment === '..')) {
+      throw new TelegramError(0)
+    }
+    const size = result.file_size
+    const fileSize = typeof size === 'number' && Number.isSafeInteger(size) && size >= 0 ? size : undefined
+    return fileSize === undefined ? { filePath } : { filePath, fileSize }
+  }
+  /**
+   * Stream one file into `target`, appending to an existing partial file when
+   * the server honours a Range request. The token only ever appears inside the
+   * request URL: a failure keeps the transport code, never the URL.
+   */
+  async download(token: string, filePath: string, target: string, signal: AbortSignal,
+    maxBytes = TELEGRAM_DOWNLOAD_LIMIT): Promise<DownloadProgress> {
+    signal.throwIfAborted()
+    const existing = await fileSize(target)
+    let offset = existing !== undefined && existing <= maxBytes ? existing : 0
+    if (existing !== undefined && existing > maxBytes) await rm(target, { force: true })
+    const url = `https://api.telegram.org/file/bot${token}/${filePath.split('/').map(encodeURIComponent).join('/')}`
+    const response = await this.fetcher(url, {
+      method: 'GET', redirect: 'error',
+      signal: AbortSignal.any([signal, AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS)]),
+      ...(offset === 0 ? {} : { headers: { range: `bytes=${offset}-` } }),
+    }).catch(error => this.transferFailure(error, signal))
+    if (response.status === 416) throw new TelegramError(416)
+    if (!response.ok) throw new TelegramError(response.status)
+    // A server that ignores Range replays the whole file: start over cleanly.
+    let restarted = offset > 0 && response.status !== 206
+    if (restarted) offset = 0
+    const length = Number(response.headers.get('content-length'))
+    const total = restarted
+      ? Number.isSafeInteger(length) && length > 0 ? length : undefined
+      : parseRangeTotal(response.headers.get('content-range'))
+        ?? (Number.isSafeInteger(length) && length > 0 ? offset + length : undefined)
+    if (total !== undefined && total > maxBytes) {
+      await response.body?.cancel().catch(() => {})
+      await rm(target, { force: true }).catch(() => {})
+      throw new TelegramError(413)
+    }
+    const handle = await open(target, offset > 0 ? 'r+' : 'w').catch(async error => {
+      if (offset === 0) throw error
+      // The partial file vanished between stat and open; the next attempt
+      // restarts, so this one must not append at a stale offset.
+      offset = 0
+      restarted = true
+      return open(target, 'w')
+    })
+    let position = offset
+    let failure: unknown
+    let oversized = false
+    const reader = response.body?.getReader()
+    try {
+      if (!reader) throw new TelegramError(0)
+      for (;;) {
+        const next = await reader.read()
+        if (next.done) break
+        const chunk = next.value
+        if (position + chunk.length > maxBytes) { oversized = true; throw new TelegramError(413) }
+        await handle.write(chunk, 0, chunk.length, position)
+        position += chunk.length
+      }
+    } catch (error) {
+      failure = error
+    } finally {
+      await reader?.cancel().catch(() => {})
+      await handle.close().catch(() => {})
+    }
+    if (failure !== undefined) {
+      // A transport failure keeps the partial file so the next attempt can
+      // resume; a file over the limit can never succeed and must not linger.
+      if (oversized) await rm(target, { force: true }).catch(() => {})
+      this.transferFailure(failure, signal)
+    }
+    if (total !== undefined && position < total) {
+      // The server closed the body early; the partial file stays resumable.
+      this.transferFailure(new Error('Telegram file download ended early'), signal)
+    }
+    return total === undefined ? { size: position, restarted } : { size: position, total, restarted }
+  }
+  /** Map any transport failure onto the shared Telegram error shape. */
+  private transferFailure(error: unknown, signal: AbortSignal): never {
+    if (signal.aborted) throw signal.reason
+    if (error instanceof TelegramError) throw error
+    throw new TelegramError(0, 0, transportCodeOf(error))
+  }
+}
+
+/** Size on disk, or undefined when the partial file does not exist yet. */
+async function fileSize(path: string): Promise<number | undefined> {
+  try { return (await stat(path)).size } catch { return undefined }
+}
+
+/** Total length parsed from a `Content-Range: bytes a-b/total` header. */
+function parseRangeTotal(value: string | null): number | undefined {
+  const total = value === null ? undefined : /\/(\d+)\s*$/.exec(value)?.[1]
+  if (total === undefined) return undefined
+  const parsed = Number(total)
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : undefined
 }

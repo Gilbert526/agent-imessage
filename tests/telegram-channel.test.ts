@@ -1,9 +1,9 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { mkdtemp, readFile, rm, stat, realpath } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, stat, realpath, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { TelegramApi, TelegramError, supportsTelegramVoice } from '../src/channels/telegram-api.js'
-import { TelegramAdapter, planLineGaps, splitTelegramLines, splitTelegramText, MAX_LINE_PARTS } from '../src/channels/telegram.js'
+import { TelegramAdapter, planLineGaps, splitTelegramLines, splitTelegramText, MAX_LINE_PARTS, type TelegramImageOptions } from '../src/channels/telegram.js'
 import { sanitizeDetail } from '../src/shared/log.js'
 import type { ChannelMessage } from '../src/channels/types.js'
 import type { RouteState } from '../src/channels/state.js'
@@ -29,8 +29,34 @@ function setup(batch: unknown[], receive?: (m: ChannelMessage)=>Promise<void>) {
   cleanup.push(()=>adapter.stop())
   return {api,adapter,store,messages,request,events}
 }
-it('accepts only owner private text, ignores edited updates, rejects attachment captions and persists offsets',async()=>{
-  const {adapter,store,messages,request,events} = setup([
+function deferred<T>() { let resolve!: (value: T) => void; const promise = new Promise<T>(r => { resolve = r }); return { promise, resolve } }
+async function tempImageDir(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(),'tg-inbox-'))
+  cleanup.push(()=>rm(dir,{recursive:true,force:true}))
+  return dir
+}
+const photoUpdate = (id:number, extra:Record<string,unknown> = {}) =>
+  inbound(id,{text:undefined,photo:[{file_id:`file-${id}`,file_size:5,width:90,height:90}],...extra})
+function setupImages(batch: unknown[], images: TelegramImageOptions, options: { receive?: (m: ChannelMessage)=>Promise<void>; filePath?: string } = {}) {
+  const api = new TelegramApi(), messages: ChannelMessage[] = []
+  const store = {state:{seen:[]} as RouteState,save:vi.fn(async()=>{})}
+  let polled = false
+  const request = vi.spyOn(api,'request').mockImplementation(async(_token,method,_body,signal)=>{
+    if (method === 'getMe') return {id:123,is_bot:true}
+    if (method !== 'getUpdates') return true
+    if (!polled) { polled=true; return batch }
+    return new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(signal.reason),{once:true}))
+  })
+  const getFile = vi.spyOn(api,'getFile').mockResolvedValue({filePath: options.filePath ?? 'photos/file_1.jpg', fileSize: 5})
+  const download = vi.spyOn(api,'download').mockImplementation(async(_token,_path,target,_signal)=>{
+    await writeFile(target,'image')
+    return {size:5,total:5,restarted:false}
+  })
+  const adapter = new TelegramAdapter(credential,store,options.receive ?? (async m=>{messages.push(m)}),()=>{},api,()=>{},images)
+  cleanup.push(()=>adapter.stop())
+  return {api,adapter,store,messages,request,getFile,download}
+}
+it('accepts only owner private text, ignores edited updates, rejects attachment captions and persists offsets',async()=>{  const {adapter,store,messages,request,events} = setup([
     inbound(1,{from:{id:999,is_bot:false}}),inbound(2,{chat:{id:456,type:'group'}}),
     inbound(3,{from:{id:456,is_bot:true}}),inbound(4,{chat:{id:999,type:'private'}}),
     {update_id:5,edited_message:inbound(5).message},
@@ -428,3 +454,160 @@ it('records one slow-bubble entry when a single bubble outlives five seconds', a
   expect(slow).toHaveLength(1)
   expect(slow[0]![1]).toMatchObject({ index: 0, attempt: 1 })
 }, 20_000)
+
+it('keeps a photo and its caption in one message with the file on disk', async () => {
+  const cwd = await tempImageDir()
+  const { adapter, messages, store } = setupImages([photoUpdate(10,{caption:'看看这个'})], {cwd,softNoticeMs:60_000,splitMs:60_000})
+  await adapter.start()
+  await expect.poll(()=>messages.length).toBe(1)
+  expect(messages[0]!.text).toBe('看看这个')
+  expect(messages[0]!.attachments).toEqual([{kind:'image',path:'inbox/telegram-10.jpg'}])
+  expect(await readFile(join(cwd,'inbox','telegram-10.jpg'),'utf8')).toBe('image')
+  expect(store.state.mediaPaths).toEqual([{messageId:'10',path:'inbox/telegram-10.jpg'}])
+})
+it('holds the lines sent right after a photo and admits them with the image', async () => {
+  const cwd = await tempImageDir()
+  const setup = setupImages([photoUpdate(20,{caption:'这张图'}), inbound(21,{text:'是报错'}), inbound(22,{text:'你帮我看看'})],
+    {cwd,softNoticeMs:60_000,splitMs:60_000})
+  const gate = deferred<boolean>()
+  setup.download.mockImplementation(async(_token,_path,target)=>{
+    await gate.promise
+    await writeFile(target,'image')
+    return {size:5,total:5,restarted:false}
+  })
+  await setup.adapter.start()
+  await expect.poll(()=>setup.store.state.pendingImages?.[0]?.supplements.length).toBe(2)
+  gate.resolve(true)
+  await expect.poll(()=>setup.messages.length).toBe(1)
+  expect(setup.messages[0]!.text).toBe('这张图\n是报错\n你帮我看看')
+  expect(setup.messages[0]!.attachments).toEqual([{kind:'image',path:'inbox/telegram-20.jpg'}])
+})
+it('admits a photo alone with no text', async () => {
+  const cwd = await tempImageDir()
+  const { adapter, messages } = setupImages([photoUpdate(30)], {cwd,softNoticeMs:60_000,splitMs:60_000})
+  await adapter.start()
+  await expect.poll(()=>messages.length).toBe(1)
+  expect(messages[0]!.text).toBe('')
+  expect(messages[0]!.attachments).toEqual([{kind:'image',path:'inbox/telegram-30.jpg'}])
+})
+it('accepts an image document and keeps its extension', async () => {
+  const cwd = await tempImageDir()
+  const { adapter, messages } = setupImages([
+    inbound(40,{text:undefined,document:{file_id:'doc-40',file_name:'shot.png',mime_type:'image/png'}}),
+  ], {cwd,softNoticeMs:60_000,splitMs:60_000})
+  await adapter.start()
+  await expect.poll(()=>messages.length).toBe(1)
+  expect(messages[0]!.attachments).toEqual([{kind:'image',path:'inbox/telegram-40.png'}])
+})
+it('keeps commands out of the image buffer so /status still answers', async () => {
+  const cwd = await tempImageDir()
+  const setup = setupImages([photoUpdate(50), inbound(51,{text:'/status'})],
+    {cwd,softNoticeMs:60_000,splitMs:60_000})
+  const gate = deferred<boolean>()
+  setup.download.mockImplementation(async(_token,_path,target)=>{
+    await gate.promise
+    await writeFile(target,'image')
+    return {size:5,total:5,restarted:false}
+  })
+  await setup.adapter.start()
+  await expect.poll(()=>setup.messages.some(message => message.text === '/status')).toBe(true)
+  expect(setup.store.state.pendingImages?.[0]?.supplements).toEqual([])
+  gate.resolve(true)
+  await expect.poll(()=>setup.messages.length).toBe(2)
+})
+it('releases held text at the split deadline and announces the late file', async () => {
+  const cwd = await tempImageDir()
+  const notices: Array<[string,string]> = []
+  const setup = setupImages([photoUpdate(60,{caption:'图'}), inbound(61,{text:'看看'})],
+    {cwd,softNoticeMs:60_000,splitMs:40,notifyModel:(account,summary)=>notices.push([account,summary])})
+  const gate = deferred<boolean>()
+  setup.download.mockImplementation(async(_token,_path,target)=>{
+    await gate.promise
+    await writeFile(target,'image')
+    return {size:5,total:5,restarted:false}
+  })
+  await setup.adapter.start()
+  await expect.poll(()=>setup.messages.length).toBe(1)
+  expect(setup.messages[0]!.text).toContain('看看')
+  expect(setup.messages[0]!.text).toContain('图片还在下载')
+  expect(setup.messages[0]!.attachments).toBeUndefined()
+  gate.resolve(true)
+  await expect.poll(()=>notices.length).toBe(1)
+  expect(notices[0]![0]).toContain('inbox/telegram-60.jpg')
+  await new Promise(resolve => setTimeout(resolve, 60))
+  expect(setup.messages).toHaveLength(1)
+})
+it('releases held text and tells ta when a photo cannot be downloaded', async () => {
+  const cwd = await tempImageDir()
+  const setup = setupImages([photoUpdate(70,{caption:'图'}), inbound(71,{text:'说明'})],
+    {cwd,attempts:1,giveUpMs:1,softNoticeMs:60_000,splitMs:60_000})
+  const gate = deferred<boolean>()
+  setup.download.mockImplementation(async()=>{
+    await gate.promise
+    throw new TelegramError(0,0,'ECONNRESET')
+  })
+  await setup.adapter.start()
+  await expect.poll(()=>setup.store.state.pendingImages?.[0]?.supplements.length).toBe(1)
+  gate.resolve(true)
+  await expect.poll(()=>setup.messages.length).toBe(1)
+  expect(setup.messages[0]!.text).toContain('说明')
+  expect(setup.messages[0]!.text).toContain('图片没下载下来')
+  expect(setup.request.mock.calls.some(call => call[1]==='sendMessage'
+    && (call[2] as {parse_mode?:string}).parse_mode==='HTML')).toBe(true)
+})
+it('resumes a pending image left by the previous process', async () => {
+  const cwd = await tempImageDir()
+  const setup = setupImages([], {cwd,softNoticeMs:60_000,splitMs:60_000})
+  setup.store.state.pendingImages = [{messageId:'80',fileId:'file-80',caption:'之前的图',supplements:[],
+    phase:'downloading',splitInjected:false,startedAt:Date.now()}]
+  await setup.adapter.start()
+  await expect.poll(()=>setup.messages.length).toBe(1)
+  expect(setup.messages[0]!.text).toBe('之前的图')
+  expect(setup.messages[0]!.attachments).toEqual([{kind:'image',path:'inbox/telegram-80.jpg'}])
+  expect(setup.store.state.pendingImages).toEqual([])
+})
+it('puts a quoted message before ta words as context', async () => {
+  const { adapter, messages } = setup([inbound(1,{reply_to_message:{message_id:900,from:{id:123,is_bot:true},text:'上次说过的那段'}})])
+  await adapter.start(); await expect.poll(()=>messages.length).toBe(1)
+  expect(messages[0]!.text).toBe('[ta 引用了你之前发的消息]\n上次说过的那段\n\ntask')
+})
+it('prefers the selected fragment when ta quotes part of a message', async () => {
+  const { adapter, messages } = setup([inbound(2,{reply_to_message:{message_id:901,from:{id:456,is_bot:false},text:'整条原文'},quote:{text:'只选中的这句'}})])
+  await adapter.start(); await expect.poll(()=>messages.length).toBe(1)
+  expect(messages[0]!.text).toContain('[ta 引用了自己之前发的消息]\n只选中的这句')
+  expect(messages[0]!.text).not.toContain('整条原文')
+})
+it('names the workspace file of a quoted image when it is known', async () => {
+  const { adapter, messages, store } = setup([inbound(3,{reply_to_message:{message_id:902,from:{id:456,is_bot:false},photo:[{file_id:'p1'}]}})])
+  store.state.mediaPaths = [{messageId:'902',path:'inbox/telegram-902.jpg'}]
+  await adapter.start(); await expect.poll(()=>messages.length).toBe(1)
+  expect(messages[0]!.text).toContain('（图片：inbox/telegram-902.jpg）')
+})
+it('falls back when a quoted voice has no local file', async () => {
+  const { adapter, messages } = setup([inbound(4,{reply_to_message:{message_id:903,from:{id:456,is_bot:false},voice:{file_id:'v1',duration:3}}})])
+  await adapter.start(); await expect.poll(()=>messages.length).toBe(1)
+  expect(messages[0]!.text).toContain('（一条语音，本地没有保存）')
+})
+it('remembers the workspace file of a sent image for later quotes', async () => {
+  const { api, adapter, messages, store } = setup([inbound(1)])
+  await adapter.start(); await expect.poll(()=>messages.length).toBe(1)
+  vi.spyOn(api,'photo').mockResolvedValue(77)
+  await messages[0]!.sendImage!({bytes:Buffer.from('x'),name:'shot.png',mimeType:'image/png',relativePath:'inbox/shot.png'})
+  expect(store.state.mediaPaths).toEqual([{messageId:'77',path:'inbox/shot.png'}])
+})
+it('finds an image downloaded before the map existed', async () => {
+  const cwd = await tempImageDir()
+  await mkdir(join(cwd,'inbox'),{recursive:true})
+  await writeFile(join(cwd,'inbox','telegram-904.jpg'),'old')
+  const setup = setupImages([inbound(5,{reply_to_message:{message_id:904,from:{id:456,is_bot:false},photo:[{file_id:'p'}]}})],
+    {cwd,softNoticeMs:60_000,splitMs:60_000})
+  await setup.adapter.start()
+  await expect.poll(()=>setup.messages.length).toBe(1)
+  expect(setup.messages[0]!.text).toContain('（图片：inbox/telegram-904.jpg）')
+})
+it('returns the created message id from a media upload', async () => {
+  const fetcher = vi.fn(async()=>Response.json({ok:true,result:{message_id:321}}))
+  const api = new TelegramApi(fetcher as unknown as typeof fetch)
+  expect(await api.photo(credential.token,'456',{bytes:Buffer.from('x'),name:'a.png',mimeType:'image/png'},new AbortController().signal)).toBe(321)
+})
+

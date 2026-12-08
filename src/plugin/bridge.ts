@@ -7,7 +7,7 @@ import type { LogEvent } from '../shared/file-log.js'
 import type { LegacySessionIdentity } from './identity.js'
 import type { ApprovalOutcome } from '@deepseek-ai/dsh-user-approval'
 import type { ApprovalInteraction, InteractionHandlers } from './interaction-types.js'
-import type { ChannelMessage } from '../channels/types.js'
+import type { ChannelAttachment, ChannelMessage } from '../channels/types.js'
 import type { MediaHandler, MediaInteraction, MediaDeliveryResult, StoredMediaReceipt } from './media-delivery.js'
 import { deliveryNoticeText, type DeliveryRecord } from './chat-style.js'
 
@@ -17,7 +17,7 @@ export interface NativeSession {
   isLive?(): boolean
   /** Queue a delivery note the model reads before its next inbound message. */
   injectNotice?(account: string, summary: string): void
-  submit(id: string, text: string, progress: () => void, interactions?: InteractionHandlers, media?: MediaHandler, stream?: (text:string)=>void, notice?: (text:string)=>Promise<void>, relay?: (text:string)=>Promise<void>): { admitted: Promise<void>; result: Promise<NativeResult> }
+  submit(id: string, text: string, progress: () => void, interactions?: InteractionHandlers, media?: MediaHandler, stream?: (text:string)=>void, notice?: (text:string)=>Promise<void>, relay?: (text:string)=>Promise<void>, attachments?: readonly ChannelAttachment[]): { admitted: Promise<void>; result: Promise<NativeResult> }
   cancel(): void
   close(): Promise<void>
 }
@@ -81,6 +81,8 @@ export class ChannelBridge {
    * injected right before that reply rather than waking an idle Agent.
    */
   private readonly pendingDelivery: DeliveryRecord[] = []
+  /** One-off notes (a late image became readable) for the next inbound message. */
+  private readonly pendingNotes: Array<{ account: string; summary: string }> = []
   /** Older failures folded away by the buffer bound; reported as a count. */
   private droppedNotices = 0
   /** Bound on retained failures: a burst of failures is one story, not a log. */
@@ -209,7 +211,8 @@ export class ChannelBridge {
   }
   /** Resolve after durable admission, keeping the channel free for /cancel. */
   async receive(message: ChannelMessage): Promise<void> {
-    if (this.closed || !message.text.trim() || this.receiving.has(message.id) || this.store.read().receipts.some(r => r.id === message.id)) return
+    // An image-only message carries no text; the attachment is the message.
+    if (this.closed || (!message.text.trim() && !message.attachments?.length) || this.receiving.has(message.id) || this.store.read().receipts.some(r => r.id === message.id)) return
     this.receiving.add(message.id)
     try {
       const command = message.text.trim()
@@ -287,7 +290,7 @@ export class ChannelBridge {
           : session.submit(receipt.inputId, message.text, () => {}, {
             question:request => this.interactions.question({...request,current:()=>request.current() && generation===this.generation && this.session===session && !this.closed},message),
           }, request => this.sendMedia(receipt.id, session, generation, message, request), stream, notice,
-            message.relayText ? text => message.relayText!(text) : undefined)
+            message.relayText ? text => message.relayText!(text) : undefined, message.attachments)
         this.executing.add(receipt.id)
         const job = this.execute(operation.result, receipt, message, async()=>{await streamChain;return streamed})
         this.work.add(job)
@@ -425,7 +428,18 @@ export class ChannelBridge {
    * message is admitted, so the note is claimed ahead of the message it
    * explains (`next-step` is claimed before `next-turn`).
    */
+  /**
+   * Queue one note the model reads before its next inbound message. Used for
+   * events that arrive between turns, such as a split image finally landing.
+   */
+  notice(account: string, summary: string = account): void {
+    this.pendingNotes.push({ account, summary })
+    if (this.pendingNotes.length > ChannelBridge.MAX_NOTICES) this.pendingNotes.shift()
+  }
   private flushNotices(session: NativeSession): void {
+    for (const note of this.pendingNotes.splice(0)) {
+      try { session.injectNotice?.(note.account, note.summary) } catch { /* best effort */ }
+    }
     if (this.pendingDelivery.length === 0) return
     const note = deliveryNoticeText(this.pendingDelivery.splice(0), this.droppedNotices)
     this.droppedNotices = 0
