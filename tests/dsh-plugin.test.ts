@@ -237,3 +237,55 @@ it('does not send fixed progress or a second reply for an admitted same-turn ste
  expect(a.send).toHaveBeenCalledExactlyOnceWith('combined answer');expect(b.send).not.toHaveBeenCalled();expect(f.store.read().receipts.every(r=>r.delivery==='sent')).toBe(true)
  const restart=fixture(f.store.read());await restart.bridge.recover(async id=>id==='a'?a:b);expect(b.send).not.toHaveBeenCalled();await f.bridge.close();await restart.bridge.close()
 })
+it('resets the binding to a fresh session and leaves the old one alone', async () => {
+  const f = fixture({ sessionId: 'channels-test', receipts: [
+    { id: 'old-sent', inputId: 'old', sessionId: 'channels-test', delivery: 'sent', result: { text: 'old answer', reason: 'completed' } },
+  ] })
+  const first = message('first', 'hello')
+  await f.bridge.receive(first)
+  expect(f.store.read().sessionId).toBe('channels-test')
+  const next: NativeSession = {
+    id: 'channels-new',
+    submit: vi.fn(() => ({ admitted: Promise.resolve(), result: Promise.resolve({ text: 'new answer', reason: 'completed' }) })),
+    cancel: vi.fn(), close: vi.fn(async () => { }),
+  }
+  const reset = message('reset', '/reset')
+  await f.bridge.receive(reset)
+  expect(f.session.cancel).toHaveBeenCalled()
+  expect(f.session.close).toHaveBeenCalledTimes(1)
+  expect(f.store.read().sessionId).toBeUndefined()
+  // The old row and its receipt journal are not edited or deleted.
+  expect(f.store.read().receipts.some(receipt => receipt.id === 'old-sent')).toBe(true)
+  expect(reset.send).toHaveBeenCalledWith('已重置。下一条消息会开新会话；旧会话仍然保留在 DSH 里，随时能打开。')
+  vi.mocked(f.host.open).mockResolvedValueOnce(next)
+  const second = message('second', 'hello')
+  await f.bridge.receive(second)
+  f.runs[0]!.result.resolve({ text: 'old answer', reason: 'completed' })
+  await f.bridge.drain()
+  expect(f.host.open).toHaveBeenLastCalledWith(undefined, expect.anything())
+  expect(f.store.read().sessionId).toBe('channels-new')
+  expect(second.send).toHaveBeenCalledWith('new answer')
+  await f.bridge.close()
+})
+it('a turn that finishes after /reset cannot write the old session back', async () => {
+  const f = fixture({ sessionId: 'channels-test', receipts: [] }), task = message('task')
+  await f.bridge.receive(task)
+  expect(f.store.read().sessionId).toBe('channels-test')
+  await f.bridge.receive(message('reset', '/reset'))
+  expect(f.store.read().sessionId).toBeUndefined()
+  f.runs[0]!.result.resolve({ text: 'late answer', reason: 'completed' })
+  await f.bridge.drain()
+  expect(f.store.read().sessionId).toBeUndefined()
+  await f.bridge.close()
+})
+it('lists /reset in help and accepts /new as the same command', async () => {
+  const f = fixture({ sessionId: 'channels-test', receipts: [] })
+  const help = message('help', '/help')
+  await f.bridge.receive(help)
+  expect(help.send).toHaveBeenCalledWith(expect.stringContaining('/reset'))
+  await f.bridge.receive(message('new', '/new'))
+  const status = message('status', '/status')
+  await f.bridge.receive(status)
+  expect(status.send).toHaveBeenCalledWith('DSH 会话：尚未创建')
+  await f.bridge.close()
+})

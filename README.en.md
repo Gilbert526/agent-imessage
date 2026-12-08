@@ -30,7 +30,7 @@ Market index: `https://cdn.jsdelivr.net/gh/ShoWin2333/agent-imessage@main/market
 
 Nothing connects until you configure a workspace, permission preset and credential reference in **Settings → Messaging Channels** and enable the binding. Upgrading means uninstall followed by install; DSH has no in-place update action yet.
 
-Idle messages enter native DSH follow-up turns; refinements steer the next step only while this channel owns the active turn. Host-originated turns keep their approval and reply ownership. There is no fixed progress-text receipt. Admission waits for inbox durability. Native `claimed` events correlate input IDs with turns; results are delivered after `turn/end` and an explicit flush. `/cancel` and `/stop` cancel current and queued work for this binding. `/status` reports its session; `/help` lists commands.
+Idle messages enter native DSH follow-up turns; refinements steer the next step only while this channel owns the active turn. Host-originated turns keep their approval and reply ownership. There is no fixed progress-text receipt. Admission waits for inbox durability. Native `claimed` events correlate input IDs with turns; results are delivered after `turn/end` and an explicit flush. `/cancel` and `/stop` cancel current and queued work for this binding. `/reset` (or `/new`) starts a fresh session and leaves the old one open in DSH. `/status` reports its session; `/help` lists commands.
 
 Restart recovery delivers completed unsent results without rerunning prompts. Interrupted old input is quarantined and removed from the resumed inbox before accepting new work. Ambiguous sends are marked `uncertain` and never retried automatically. This does not promise end-to-end exactly-once delivery.
 

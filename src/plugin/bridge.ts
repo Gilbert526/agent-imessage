@@ -237,10 +237,7 @@ export class ChannelBridge {
         if (this.commands?.matches(text)) {
           const outcome = await this.commands.run(text, {
             sessionId:this.store.read().sessionId, preferences:this.store.read().preferences??{},
-            reset:async()=>{
-              this.generation++;this.interactions.cancel();this.session?.cancel();await this.session?.close();this.session=undefined
-              const {sessionId:_,...state}=this.store.read();await this.store.write(state)
-            },
+            reset:async()=>{await this.resetSession()},
             resume:async()=>{
               if(!this.session||this.session.isLive?.()===false){
                 this.host.configure?.(this.store.read().preferences??{})
@@ -253,10 +250,12 @@ export class ChannelBridge {
           reply={id:message.id,inputId:randomUUID(),sessionId:this.store.read().sessionId??'',delivery:'pending',result:{text:result,reason:'command'}}
           await this.replace(reply);return
         }
-        if (['/cancel', '/stop', '/status', '/help'].includes(text)) {
+        if (['/cancel', '/stop', '/status', '/help', '/reset', '/new'].includes(text)) {
+          if (text === '/reset' || text === '/new') await this.resetSession()
           const result = text === '/status' ? `DSH 会话：${this.store.read().sessionId ?? '尚未创建'}`
-            : text === '/help' ? '发送文字任务；/cancel 取消；/status 查看会话。审批用 /approve 或 /deny；问答用 /answer，必须携带请求凭据。'
-              : '已请求 DSH 取消本渠道工作。'
+            : text === '/help' ? '发送文字任务；/cancel 取消；/reset 换新会话（旧会话保留）；/status 查看会话。审批用 /approve 或 /deny；问答用 /answer，必须携带请求凭据。'
+              : text === '/reset' || text === '/new' ? '已重置。下一条消息会开新会话；旧会话仍然保留在 DSH 里，随时能打开。'
+                : '已请求 DSH 取消本渠道工作。'
           // Commands are deduplicated too; cancellation bypasses the execution queue.
           const receipt: Receipt = { id: message.id, inputId: randomUUID(), sessionId: this.store.read().sessionId ?? '', delivery: 'pending', result: { text: result, reason: 'command' } }
           await this.replace(receipt)
@@ -300,6 +299,25 @@ export class ChannelBridge {
       })
       if (reply) await this.deliver(reply, message)
     } finally { this.receiving.delete(message.id) }
+  }
+  /**
+   * Detach the binding from its DSH session so the next message opens a new
+   * one. Only the pointer is cleared: the old session file, its history and the
+   * receipt journal stay untouched, so it can still be opened from the desktop.
+   */
+  private async resetSession(): Promise<void> {
+    this.generation++
+    this.interactions.cancel()
+    this.session?.cancel()
+    await this.session?.close()
+    this.session = undefined
+    // Queued delivery notes describe the conversation being left behind; the
+    // next message starts fresh and must not be told about a previous session.
+    this.pendingDelivery.splice(0)
+    this.pendingNotes.splice(0)
+    this.droppedNotices = 0
+    const { sessionId: _sessionId, ...state } = this.store.read()
+    await this.store.write(state)
   }
   private async execute(resultPromise: Promise<NativeResult>, receipt: Receipt, message: ChannelMessage, streamed:()=>Promise<boolean> = async()=>false): Promise<void> {
     const result = await message.responding(() => resultPromise)
