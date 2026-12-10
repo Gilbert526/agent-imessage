@@ -15,6 +15,7 @@ import type {} from '@deepseek-ai/dsh-sandbox'
 import type {} from '@deepseek-ai/dsh-sandbox-policy'
 import { sendApprovedMedia } from './approved-media.js'
 import { announceChannelNotice, channelLabel, registerChannelPrompt } from './chat-style.js'
+import { COUNTERPART } from '../shared/wording.js'
 import { VOICE_INBOX_DIRNAME } from './voice-inbox.js'
 import type { ChannelAttachment } from '../channels/types.js'
 import { createPreferenceStore } from '../shared/preferences.js'
@@ -371,8 +372,8 @@ export class DshNativeHost implements NativeHost {
           let relayed = text
           if (this.channelKind && (text || attachments?.length)) {
             const lines = [
-              `message relayed by plugin 'dsh-channels' from channel '${this.channelKind}'`,
-              text ? quoteRelayed(text) : '（ta 只发了图片，没有文字）',
+              `【来自 ${channelLabel(this.channelKind)}】${COUNTERPART}说：`,
+              text ? quoteRelayed(text) : `（${COUNTERPART}只发了图片，没有文字）`,
             ]
             if (attachments?.length) lines.push('', ...attachments.map(attachment => `[图片] ${attachment.path}（需要看内容时请调用 read_image）`))
             relayed = lines.join('\n')
