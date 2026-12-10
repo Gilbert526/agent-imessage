@@ -58,7 +58,7 @@ it('wraps channel input in a quoted relay envelope naming the channel kind', asy
   f.agent.followup.mockImplementation(value => { input = value; f.emit('agent/inbox/claimed', { agent: f.agent, message: value, turn: 7 }) })
   const operation = session.submit('relayed-input', '下午三点出发\n\n第二段', () => {})
   await operation.admitted
-  expect(input.content).toEqual([{ type: 'text', text: "message relayed by plugin 'dsh-channels' from channel 'telegram'\n> 下午三点出发\n>\n> 第二段" }])
+  expect(input.content).toEqual([{ type: 'text', text: "【来自 Telegram】对方说：\n> 下午三点出发\n>\n> 第二段" }])
   await session.close()
 })
 it('appends downloaded images after the quoted envelope', async () => {
@@ -68,7 +68,7 @@ it('appends downloaded images after the quoted envelope', async () => {
   const operation = session.submit('image-input', '这是报错截图', () => {}, undefined, undefined, undefined, undefined, undefined,
     [{ kind: 'image', path: 'inbox/telegram-1.jpg' }])
   await operation.admitted
-  expect(input.content).toEqual([{ type: 'text', text: "message relayed by plugin 'dsh-channels' from channel 'telegram'\n> 这是报错截图\n\n[图片] inbox/telegram-1.jpg（需要看内容时请调用 read_image）" }])
+  expect(input.content).toEqual([{ type: 'text', text: "【来自 Telegram】对方说：\n> 这是报错截图\n\n[图片] inbox/telegram-1.jpg（需要看内容时请调用 read_image）" }])
   await session.close()
 })
 it('describes an image-only message without an empty quote', async () => {
@@ -78,7 +78,7 @@ it('describes an image-only message without an empty quote', async () => {
   const operation = session.submit('image-only', '', () => {}, undefined, undefined, undefined, undefined, undefined,
     [{ kind: 'image', path: 'inbox/telegram-2.png' }])
   await operation.admitted
-  expect(input.content).toEqual([{ type: 'text', text: "message relayed by plugin 'dsh-channels' from channel 'telegram'\n（ta 只发了图片，没有文字）\n\n[图片] inbox/telegram-2.png（需要看内容时请调用 read_image）" }])
+  expect(input.content).toEqual([{ type: 'text', text: "【来自 Telegram】对方说：\n（对方只发了图片，没有文字）\n\n[图片] inbox/telegram-2.png（需要看内容时请调用 read_image）" }])
   await session.close()
 })
 it('leaves desktop input unwrapped when no channel kind is configured', async () => {

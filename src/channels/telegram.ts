@@ -10,6 +10,7 @@ import { pause, record } from './weixin-api.js'
 import { approvalStatus, APPROVAL_STATUS_RESERVE } from './approval.js'
 import type { LogEvent, LogFields } from '../shared/file-log.js'
 import { sanitizeDetail } from '../shared/log.js'
+import { COUNTERPART } from '../shared/wording.js'
 
 export function splitTelegramText(text: string, limit = 4096): string[] {
   const result: string[] = []; let part = ''
@@ -453,7 +454,7 @@ export class TelegramAdapter implements ChannelAdapter {
     const from = record(reply.from)
     const date = typeof reply.date === 'number' ? new Date(reply.date * 1000) : undefined
     const stamp = date === undefined ? '之前' : `在 ${date.toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'})}`
-    const lines = [`[ta 引用了${from.is_bot === true ? '你' : '自己'}${stamp}发的消息]`]
+    const lines = [`[${COUNTERPART}引用了${from.is_bot === true ? '你' : '自己'}${stamp}发的消息]`]
     const quote = record(raw.quote)
     const selected = typeof quote.text === 'string' ? quote.text : undefined
     const full = typeof reply.text === 'string' ? reply.text : typeof reply.caption === 'string' ? reply.caption : undefined
@@ -764,7 +765,7 @@ export class TelegramAdapter implements ChannelAdapter {
     await this.sendNotice(`${time} 发的那张图下好啦，现在能看了～`, signal)
     try {
       this.images?.notifyModel?.(
-        `[通知] ta 在 ${time} 发了一张图片，现在已经下载到 ${pending.path}；需要看内容时请调用 read_image。`,
+        `[通知] ${COUNTERPART}在 ${time} 发了一张图片，现在已经下载到 ${pending.path}；需要看内容时请调用 read_image。`,
         `图片已就绪：${pending.path}`,
       )
     } catch {

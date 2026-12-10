@@ -569,12 +569,12 @@ it('resumes a pending image left by the previous process', async () => {
 it('puts a quoted message before ta words as context', async () => {
   const { adapter, messages } = setup([inbound(1,{reply_to_message:{message_id:900,from:{id:123,is_bot:true},text:'上次说过的那段'}})])
   await adapter.start(); await expect.poll(()=>messages.length).toBe(1)
-  expect(messages[0]!.text).toBe('[ta 引用了你之前发的消息]\n上次说过的那段\n\ntask')
+  expect(messages[0]!.text).toBe('[对方引用了你之前发的消息]\n上次说过的那段\n\ntask')
 })
 it('prefers the selected fragment when ta quotes part of a message', async () => {
   const { adapter, messages } = setup([inbound(2,{reply_to_message:{message_id:901,from:{id:456,is_bot:false},text:'整条原文'},quote:{text:'只选中的这句'}})])
   await adapter.start(); await expect.poll(()=>messages.length).toBe(1)
-  expect(messages[0]!.text).toContain('[ta 引用了自己之前发的消息]\n只选中的这句')
+  expect(messages[0]!.text).toContain('[对方引用了自己之前发的消息]\n只选中的这句')
   expect(messages[0]!.text).not.toContain('整条原文')
 })
 it('names the workspace file of a quoted image when it is known', async () => {

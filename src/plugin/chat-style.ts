@@ -18,6 +18,7 @@
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { boundContextSummary, createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { ChannelPreferences } from '../shared/preferences.js'
+import { COUNTERPART } from '../shared/wording.js'
 
 /** Context names are unique per Agent; order keeps them after the persona suffix. */
 const FACTS_NAME = 'dsh-channels:facts'
@@ -161,9 +162,9 @@ function describe(record: DeliveryRecord): string {
 export function deliveryNoticeText(records: readonly DeliveryRecord[], dropped = 0): { account: string; summary: string } | undefined {
   if (records.length === 0) return undefined
   const account = records.length === 1 && dropped === 0
-    ? `[通知] ${describe(records[0]!)} 没有确认送达（可能是网络问题），ta 可能没收到。`
+    ? `[通知] ${describe(records[0]!)} 没有确认送达（可能是网络问题），${COUNTERPART}可能没收到。`
     : [
-        '[通知] 下面这些回复没有确认送达（可能是网络问题），ta 可能没收到：',
+        `[通知] 下面这些回复没有确认送达（可能是网络问题），${COUNTERPART}可能没收到：`,
         ...records.map(record => `- ${describe(record)}：未确认`),
         ...(dropped > 0 ? [`（更早还有 ${dropped} 条失败记录）`] : []),
       ].join('\n')
