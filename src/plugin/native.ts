@@ -5,7 +5,7 @@ import type { } from '@deepseek-ai/dsh-agent-default-model'
 import type { } from '@deepseek-ai/dsh-agent-preset-registry'
 import type { } from '@deepseek-ai/dsh-permission-presets'
 import { freezeMessage, MessageId, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
-import { SessionId, foldRequestHeader, interruptedTurnClosers, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { SessionId, interruptedTurnClosers, type SessionEvent } from '@deepseek-ai/dsh-session'
 import type { } from '@deepseek-ai/dsh-session-persistence'
 import { UserQuestionError } from '@deepseek-ai/dsh-user-questions'
 import type {} from '@deepseek-ai/dsh-user-approval'
@@ -58,6 +58,14 @@ export function withoutRelayed(input: { relayed: string }, result: NativeResult)
   if (!input.relayed || !result.text.startsWith(input.relayed)) return result
   const text = result.text.slice(input.relayed.length)
   return text ? { ...result, text } : { ...result, text, alreadySent: true }
+}
+/** Read the call config of the newest logged request header; DSH 0.3.0 dropped the `foldRequestHeader` helper. */
+export function latestRequestConfig(events: readonly SessionEvent[]) {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]
+    if (event?.type === 'request/header') return event.data.header.config
+  }
+  return undefined
 }
 /** Fold native log boundaries, including claimed input rejected before user/message. */
 export function resultFromEvents(events: readonly SessionEvent[], inputId: string): NativeResult | undefined {
@@ -139,7 +147,7 @@ export class DshNativeHost implements NativeHost {
       try {
         const events = (await stored.read(0, undefined, { signal })).events
         signal.throwIfAborted()
-        const config = foldRequestHeader(events)?.config
+        const config = latestRequestConfig(events)
         if (config) selection = { provider: config.provider, model: config.model, ...(config.reasoningEffort === undefined ? {} : { reasoningEffort: config.reasoningEffort }) }
         for (const event of events) if (event.type === 'agent-preset/selected') preset = event.data.agentPreset ?? this.ctx.agentPresets.defaultId
       } finally { await stored.close() }
@@ -156,7 +164,7 @@ export class DshNativeHost implements NativeHost {
     let handle: AgentHandle
     try {
       handle = id ? await this.lifetime.agents.resume({ resumeSessionId: SessionId(id), agentOptions: options, setup, signal })
-        : await this.lifetime.agents.create({ sessionId: SessionId(`channels-${this.binding}-${randomUUID()}`), meta: { cwd: this.cwd, agentPreset: preset }, agentOptions: options, setup, signal })
+        : await this.lifetime.agents.create({ sessionId: SessionId(`channels-${this.binding}-${randomUUID()}`), meta: { cwd: this.cwd, ...(preset === undefined ? {} : { agentPreset: preset }) }, agentOptions: options, setup, signal })
     } catch (error) {
       signal.throwIfAborted()
       // Desktop can claim the session while the plugin is reading its saved state.
