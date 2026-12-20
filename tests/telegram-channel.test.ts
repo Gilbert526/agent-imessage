@@ -279,6 +279,17 @@ it('keeps announcing the upload while a slow voice note is streaming', async () 
   const announces = request.mock.calls.filter(c=>c[1]==='sendChatAction'&&(c[2] as {action:string}).action==='upload_voice')
   expect(announces.length).toBeGreaterThanOrEqual(2)
 })
+it('retries a media upload once after a short beat', async () => {
+  const { adapter, messages, api, events } = setup([inbound(1)])
+  await adapter.start(); await expect.poll(()=>messages.length).toBe(1)
+  let uploads = 0
+  vi.spyOn(api,'voice').mockImplementation(async () => { uploads += 1; if (uploads === 1) throw new TelegramError(0) })
+  const audio = { bytes: opusFixture(), name: 'voice.ogg', mimeType: 'audio/ogg' }
+  await messages[0]!.sendVoice(audio, new AbortController().signal)
+  expect(uploads).toBe(2)
+  const entries = events.filter(([name, fields])=>name==='outbound' && fields?.kind==='voice')
+  expect(entries.at(-1)![1]).toMatchObject({ attempts: 2 })
+}, 10_000)
 it('keeps the typing status alive while one bubble is still sending', async () => {
   const { adapter, messages, request } = setup([inbound(1)])
   await adapter.start(); await expect.poll(()=>messages.length).toBe(1)

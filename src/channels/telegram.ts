@@ -57,6 +57,9 @@ const TEXT_SEND_ATTEMPTS = 3
 /** First retry waits a fixed beat; the last waits for the poller to see the link again. */
 const TEXT_RETRY_FIRST_DELAY_MS = 2_000
 const TEXT_RETRY_RECONNECT_WAIT_MS = 30_000
+/** A media upload that dies on the link gets one more try after a short beat. */
+const MEDIA_SEND_ATTEMPTS = 2
+const MEDIA_RETRY_DELAY_MS = 2_000
 /** Only a bubble this slow earns an entry beyond the batch summary. */
 const SLOW_BUBBLE_MS = 5_000
 /** Appended to a bubble that only went out on a retry. */
@@ -320,9 +323,19 @@ export class TelegramAdapter implements ChannelAdapter {
         AbortSignal.any([signal, AbortSignal.timeout(ANNOUNCE_TIMEOUT_MS)])).catch(()=>{})
       if (timing) timing.actionMs = Date.now() - announced
       const started = Date.now()
-      let result: Result
-      try { result = await run() } finally { if (timing) timing.uploadMs = Date.now() - started }
-      return result
+      let attempts = 0
+      try {
+        for (;;) {
+          attempts += 1
+          try { return await run() }
+          catch (error) {
+            if (attempts >= MEDIA_SEND_ATTEMPTS || signal.aborted) throw error
+            // A link that dies mid-upload gets one more try after a short beat.
+            await pause(signal, MEDIA_RETRY_DELAY_MS)
+            if (this.state.phase !== 'listening') await this.waitListening(signal, TEXT_RETRY_RECONNECT_WAIT_MS)
+          }
+        }
+      } finally { if (timing) { timing.attempts = attempts; timing.uploadMs = Date.now() - started } }
     } finally { release() }
   }
   private message(id: string, text: string, signal: AbortSignal): ChannelMessage {
