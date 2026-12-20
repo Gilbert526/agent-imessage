@@ -427,6 +427,28 @@ it('retries one failed bubble once and marks it as a retry', async () => {
   expect((sendCalls[1]![2] as {text:string}).text).toBe('one bubble\n\n<i>本条消息重试发出</i>')
   expect((sendCalls[1]![2] as {parse_mode?:string}).parse_mode).toBe('HTML')
 })
+it('gives a bubble two recovery chances, waiting for listening before the last', async () => {
+  const { adapter, messages, request } = setup([inbound(1)])
+  await adapter.start(); await expect.poll(()=>messages.length).toBe(1)
+  const original = request.getMockImplementation()!
+  let sends = 0
+  const times: number[] = []
+  request.mockImplementation(async (token, method, body, signal) => {
+    if (method === 'sendMessage') { sends += 1; times.push(Date.now()); if (sends <= 2) throw new Error('network blip') }
+    return original(token, method, body, signal)
+  })
+  // Put the poller between attempts so the second retry has to wait for it.
+  ;(adapter as unknown as { publish(state: unknown): void }).publish({phase:'retrying', attempt:1, retryAt:0, retryReason:'telegram-poll'})
+  const sending = messages[0]!.send('one bubble')
+  await vi.waitFor(()=>expect(sends).toBe(2), { timeout: 6000 })
+  // First retry waited a fixed beat; the last one is parked until listening.
+  expect(times[1]! - times[0]!).toBeGreaterThanOrEqual(1900)
+  await new Promise(resolve => setTimeout(resolve, 150))
+  expect(sends).toBe(2)
+  ;(adapter as unknown as { publish(state: unknown): void }).publish({phase:'listening'})
+  await sending
+  expect(sends).toBe(3)
+}, 15_000)
 it('reports one summary per batch and no entry per bubble', async () => {
   const { adapter, messages, events } = setup([inbound(1)])
   await adapter.start(); await expect.poll(()=>messages.length).toBe(1)

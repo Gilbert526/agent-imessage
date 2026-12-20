@@ -52,8 +52,11 @@ const CHAT_ACTION_HEARTBEAT_MS = 4_000
 const ANNOUNCE_TIMEOUT_MS = 5_000
 /** One bubble's own bound; the idle beat between bubbles is never counted. */
 const TEXT_SEND_TIMEOUT_MS = 15_000
-/** One retry recovers a single slow bubble without risking a duplicate storm. */
-const TEXT_SEND_ATTEMPTS = 2
+/** Three attempts: two recovery chances after the first failure. */
+const TEXT_SEND_ATTEMPTS = 3
+/** First retry waits a fixed beat; the last waits for the poller to see the link again. */
+const TEXT_RETRY_FIRST_DELAY_MS = 2_000
+const TEXT_RETRY_RECONNECT_WAIT_MS = 30_000
 /** Only a bubble this slow earns an entry beyond the batch summary. */
 const SLOW_BUBBLE_MS = 5_000
 /** Appended to a bubble that only went out on a retry. */
@@ -195,6 +198,8 @@ export class TelegramAdapter implements ChannelAdapter {
   private stopping: Promise<void> | undefined
   private readonly statuses: ChatActionKeeper
   private readonly outbound: OutboundQueue
+  /** Text retries parked until the poller reports the link listening again. */
+  private readonly listeningWaiters = new Set<(ok: boolean) => void>()
   private imageWorker: Promise<void> | undefined
   private readonly imageTimers = new Map<string, { soft?: ReturnType<typeof setTimeout>; split?: ReturnType<typeof setTimeout> }>()
   /** Route-state writes from the poll loop and the image worker never interleave. */
@@ -211,7 +216,41 @@ export class TelegramAdapter implements ChannelAdapter {
       this.api.request(credential.token,'sendChatAction',{chat_id:credential.ownerUserId,action},signal))
     this.outbound = new OutboundQueue(this.statuses, { pause })
   }
-  private publish(state: RuntimeView) { this.state = state; this.onState(state) }
+  private publish(state: RuntimeView) {
+    this.state = state
+    this.onState(state)
+    // A text retry waiting for the link comes back as soon as the poller does.
+    if (state.phase === 'listening' && this.listeningWaiters.size > 0) {
+      for (const wake of [...this.listeningWaiters]) wake(true)
+      this.listeningWaiters.clear()
+    }
+  }
+  /** Wait, bounded, for the poller to report listening again. */
+  private waitListening(signal: AbortSignal, timeoutMs: number): Promise<boolean> {
+    if (this.state.phase === 'listening') return Promise.resolve(true)
+    if (signal.aborted) return Promise.resolve(false)
+    return new Promise<boolean>(resolve => {
+      let done = false
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const waiter = {
+        wake: (ok: boolean) => {
+          if (done) return
+          done = true
+          if (timer !== undefined) clearTimeout(timer)
+          signal.removeEventListener('abort', abort)
+          this.listeningWaiters.delete(waiter.wake)
+          resolve(ok)
+        },
+      }
+      const abort = () => waiter.wake(false)
+      timer = setTimeout(() => waiter.wake(false), timeoutMs)
+      timer.unref?.()
+      signal.addEventListener('abort', abort, { once: true })
+      this.listeningWaiters.add(waiter.wake)
+      // The poller may have reported listening before we registered.
+      if (this.state.phase === 'listening') waiter.wake(true)
+    })
+  }
   async start() {
     await this.stopping
     if (this.controller) return
@@ -325,6 +364,10 @@ export class TelegramAdapter implements ChannelAdapter {
                   return
                 } catch (error) {
                   if (attempts >= TEXT_SEND_ATTEMPTS || combined.aborted) throw error
+                  // First retry: a short fixed beat. The last one: wait, bounded,
+                  // until the poller sees the link listening again.
+                  if (attempts === 1) await pause(combined, TEXT_RETRY_FIRST_DELAY_MS)
+                  else if (this.state.phase !== 'listening') await this.waitListening(combined, TEXT_RETRY_RECONNECT_WAIT_MS)
                 }
               }
             } finally {
