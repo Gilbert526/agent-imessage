@@ -15,6 +15,7 @@ import type {} from '@deepseek-ai/dsh-subprocess'
 import type {} from '@deepseek-ai/dsh-sandbox'
 import type {} from '@deepseek-ai/dsh-sandbox-policy'
 import { sendApprovedMedia } from './approved-media.js'
+import { channelUserSource } from './channel-source.js'
 import { announceChannelNotice, channelLabel, registerChannelPrompt } from './chat-style.js'
 import { COUNTERPART } from '../shared/wording.js'
 import { VOICE_INBOX_DIRNAME } from './voice-inbox.js'
@@ -390,7 +391,7 @@ export class DshNativeHost implements NativeHost {
             relayed = [text, ...attachments.map(attachment => `[图片] ${attachment.path}（需要看内容时请调用 read_image）`)]
               .filter(line => line !== '').join('\n\n')
           }
-          const message = freezeMessage({ id: MessageId(id), role: 'user', content: [{ type: 'text', text: relayed }], source: { kind: 'dsh-channels' } })
+          const message = freezeMessage({ id: MessageId(id), role: 'user', content: [{ type: 'text', text: relayed }], source: channelUserSource })
           // No await between status and native admission. DSH resolves closing/abort races.
           const ownsTurn = [...pending].some(([inputId,input]) => input.turn !== undefined && !input.suppressed && !input.controller.signal.aborted && leaders.get(input.turn) === inputId)
           if (agent.status === 'running' && ownsTurn) agent.steer(message)

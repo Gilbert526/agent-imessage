@@ -38,7 +38,9 @@ it('subscribes before followup, matches exact agent/input/turn, awaits terminal 
   f.agent.followup.mockImplementation(value => { input = value; f.emit('agent/inbox/claimed', { agent: f.agent, message: value, turn: 7 }) })
   const progress = vi.fn(), operation = session.submit('owned-input', 'synthetic', progress)
   await operation.admitted
-  expect(input).toMatchObject({ id: 'owned-input', role: 'user', source: { kind: 'dsh-channels' } })
+  // kind 'user' is what DSH (and dsh-feiyu-mood) use to recognize the human's own prompt;
+  // via keeps the channel binding identifiable to this plugin.
+  expect(input).toMatchObject({ id: 'owned-input', role: 'user', source: { kind: 'user', via: 'dsh-channels' } })
   expect(Object.isFrozen(input)).toBe(true)
   f.emit('session/event', {}, { type: 'turn/end', data: { turn: 7, reason: { kind: 'completed' } } })
   f.emit('session/event', f.agent.session, { type: 'assistant/message', data: { turn: 8, message: { content: [{ type: 'text', text: 'other turn' }] } } })

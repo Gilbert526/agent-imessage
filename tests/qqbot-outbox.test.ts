@@ -28,6 +28,16 @@ it('journals offline desktop completion before looking up transport and recovers
   expect(send).toHaveBeenCalledExactlyOnceWith('offline desktop answer');expect(f.host.inspect).not.toHaveBeenCalled()
   expect(f.store.read().receipts[0]?.delivery).toBe('sent');await restarted.close()
 })
+
+it('does not relay a channel input back as a QQ external turn after channels use kind:user',async()=>{
+  const f=fixture()
+  f.session.append('user/message',createUserMessage({content:[{type:'text',text:'channel input'}],source:{kind:'user',via:'dsh-channels'} as any}),{surfaceOp:'append'})
+  f.completion()
+  await new Promise(resolve=>setTimeout(resolve,25))
+  expect(f.scheduledMessage).not.toHaveBeenCalled()
+  expect(f.store.read().receipts).toEqual([])
+})
+
 it('keeps a result pending if transport acquisition fails before any send',async()=>{
   const f=fixture();f.scheduledMessage.mockRejectedValue(new Error('QQ is not connected'));f.completion()
   await vi.waitFor(()=>expect(f.scheduledMessage).toHaveBeenCalledOnce());await f.bridge.drain()

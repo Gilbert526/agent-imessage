@@ -7,7 +7,7 @@ import {QQCommands} from '../src/plugin/qqbot-commands.js'
 import {QQBotSetupController} from '../src/plugin/qqbot-setup.js'
 import {installQQPresentation} from '../src/plugin/qqbot-presentation.js'
 
-function external(){
+function external(policy:'off'|'c2c'='c2c'){
   const session=createTestSession('qq-owned',{cwd:'/workspace'})
   session.append('turn/start',{turn:1});session.append('user/message',createUserMessage({content:[{type:'text',text:'task'}],source:{kind:'user'}}),{surfaceOp:'append'})
   const reader={resolve:vi.fn(async()=>({targetKey:'file',displayPath:'/workspace/report.pdf'})),processPath:()=>'/workspace/report.pdf',contains:()=>true,stat:async()=>({type:'file',size:4}),readBytes:vi.fn(async()=>Buffer.from('test'))}
@@ -15,7 +15,7 @@ function external(){
   let listener:any
   const ctx={on:vi.fn((_event:string,fn:any)=>{listener=fn;return()=>{}}),agents:{get:()=>agent},agentPresets:{serviceFor:()=>reader},get:()=>({request}),sessions:{flush:vi.fn(async()=>true)}} as any
   const state={sessionId:session.id,receipts:[] as any[]},adapter={scheduledMessage:vi.fn(async()=>({send}))} as any
-  registerQQPresented(ctx,{state:()=>state,bridge:{deliverExternalMedia:deliver} as any,adapter,cwd:'/workspace',policy:'c2c',signal:signal.signal,options:{maxFiles:4}})
+  registerQQPresented(ctx,{state:()=>state,bridge:{deliverExternalMedia:deliver} as any,adapter,cwd:'/workspace',policy,signal:signal.signal,options:{maxFiles:4}})
   const exec={agent,name:'present',callId:'present-call',signal:signal.signal},result={isError:false,value:{turn:1,files:[{path:'report.pdf'}]},content:[]}
   const run=(e=exec,r=result,decision:any={kind:'accept'})=>listener(e,r,async()=>decision)
   return {run,exec,result,request,reader,deliver,state,session,send,signal,adapter,ctx}
@@ -72,6 +72,13 @@ it('shares per-turn file limits and duplicate suppression across channel and des
   await f.run(f.exec,result);await f.run(f.exec,result)
   expect(f.request).toHaveBeenCalledTimes(4);expect(f.deliver).toHaveBeenCalledTimes(4)
   expect(f.send).toHaveBeenCalledOnce();expect(f.send).toHaveBeenCalledWith(expect.stringContaining('超出本轮交付上限'))
+})
+
+it('recognizes a kind:user channel input by its via marker when QQ proactive policy is off',async()=>{
+  const f=external('off')
+  f.session.append('user/message',createUserMessage({content:[{type:'text',text:'channel input'}],source:{kind:'user',via:'dsh-channels'} as any}),{surfaceOp:'append'})
+  await f.run()
+  expect(f.deliver).toHaveBeenCalledOnce()
 })
 
 it('routes QQ commands through binding lifecycle controls without entering the model or changing permissions',async()=>{
