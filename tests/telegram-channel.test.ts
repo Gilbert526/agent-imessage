@@ -290,6 +290,15 @@ it('retries a media upload once after a short beat', async () => {
   const entries = events.filter(([name, fields])=>name==='outbound' && fields?.kind==='voice')
   expect(entries.at(-1)![1]).toMatchObject({ attempts: 2 })
 }, 10_000)
+it('gives up on a media upload after two failed attempts', async () => {
+  const { adapter, messages, api } = setup([inbound(1)])
+  await adapter.start(); await expect.poll(()=>messages.length).toBe(1)
+  let uploads = 0
+  vi.spyOn(api,'voice').mockImplementation(async () => { uploads += 1; throw new TelegramError(0) })
+  const audio = { bytes: opusFixture(), name: 'voice.ogg', mimeType: 'audio/ogg' }
+  await expect(messages[0]!.sendVoice(audio, new AbortController().signal)).rejects.toThrow('Telegram request failed')
+  expect(uploads).toBe(2)
+}, 10_000)
 it('keeps the typing status alive while one bubble is still sending', async () => {
   const { adapter, messages, request } = setup([inbound(1)])
   await adapter.start(); await expect.poll(()=>messages.length).toBe(1)

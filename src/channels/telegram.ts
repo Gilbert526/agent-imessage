@@ -60,6 +60,8 @@ const TEXT_RETRY_RECONNECT_WAIT_MS = 30_000
 /** A media upload that dies on the link gets one more try after a short beat. */
 const MEDIA_SEND_ATTEMPTS = 2
 const MEDIA_RETRY_DELAY_MS = 2_000
+/** One upload attempt's own bound: 38 of 39 historical successes finished inside 30s. */
+const MEDIA_ATTEMPT_TIMEOUT_MS = 30_000
 /** Only a bubble this slow earns an entry beyond the batch summary. */
 const SLOW_BUBBLE_MS = 5_000
 /** Appended to a bubble that only went out on a retry. */
@@ -311,7 +313,7 @@ export class TelegramAdapter implements ChannelAdapter {
     }
   }
   /** Announce a media status, hold it through the transfer, then release. */
-  private async mediaPhase<Result>(action: string, signal: AbortSignal, timing: LogFields | undefined, run: () => Promise<Result>): Promise<Result> {
+  private async mediaPhase<Result>(action: string, signal: AbortSignal, timing: LogFields | undefined, run: (signal: AbortSignal) => Promise<Result>): Promise<Result> {
     const {token,ownerUserId} = this.credential
     const release = this.statuses.hold(action, signal)
     const announced = Date.now()
@@ -327,10 +329,13 @@ export class TelegramAdapter implements ChannelAdapter {
       try {
         for (;;) {
           attempts += 1
-          try { return await run() }
+          // Each attempt has its own bound, so one hung upload cannot eat the
+          // whole delivery window (the batch window stays as a backstop).
+          const attemptSignal = AbortSignal.any([signal, AbortSignal.timeout(MEDIA_ATTEMPT_TIMEOUT_MS)])
+          try { return await run(attemptSignal) }
           catch (error) {
             if (attempts >= MEDIA_SEND_ATTEMPTS || signal.aborted) throw error
-            // A link that dies mid-upload gets one more try after a short beat.
+            // A link that dies mid-upload (or a stuck attempt) gets one more try.
             await pause(signal, MEDIA_RETRY_DELAY_MS)
             if (this.state.phase !== 'listening') await this.waitListening(signal, TEXT_RETRY_RECONNECT_WAIT_MS)
           }
@@ -434,7 +439,7 @@ export class TelegramAdapter implements ChannelAdapter {
           await this.outbound.enqueue({
             id: `${id}:image`, lane: 'normal', gapBefore: 0, signal: combined,
             run: async () => {
-              const sent = await this.mediaPhase('upload_photo', combined, undefined, () => this.api.photo(token,ownerUserId,media,combined))
+              const sent = await this.mediaPhase('upload_photo', combined, undefined, attempt => this.api.photo(token,ownerUserId,media,attempt))
               this.rememberMediaPath(sent, media.relativePath)
             },
           })
@@ -446,7 +451,7 @@ export class TelegramAdapter implements ChannelAdapter {
           await this.outbound.enqueue({
             id: `${id}:file`, lane: 'normal', gapBefore: 0, signal: combined,
             run: async () => {
-              const sent = await this.mediaPhase('upload_document', combined, undefined, () => this.api.file(token,ownerUserId,media,combined))
+              const sent = await this.mediaPhase('upload_document', combined, undefined, attempt => this.api.file(token,ownerUserId,media,attempt))
               this.rememberMediaPath(sent, media.relativePath)
             },
           })
@@ -455,13 +460,13 @@ export class TelegramAdapter implements ChannelAdapter {
       sendVoice: (media, cancellation) => {
         // The announce and the upload are timed separately, so a stalled start
         // stays distinguishable from a stalled transfer.
-        const timing: LogFields = {}
+        const timing: LogFields = { bytes: media.bytes.byteLength }
         const combined = cancellation ? AbortSignal.any([signal,cancellation]) : signal
         return this.deliver('voice', async () => {
           await this.outbound.enqueue({
             id: `${id}:voice`, lane: 'normal', gapBefore: 0, signal: combined,
             run: async () => {
-              const sent = await this.mediaPhase('upload_voice', combined, timing, () => this.api.voice(token,ownerUserId,media,combined))
+              const sent = await this.mediaPhase('upload_voice', combined, timing, attempt => this.api.voice(token,ownerUserId,media,attempt))
               this.rememberMediaPath(sent, media.relativePath)
             },
           })
