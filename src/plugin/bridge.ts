@@ -49,7 +49,7 @@ const MEDIA_LABELS: Readonly<Record<string, string>> = { voice: '语音', image:
 /** Keep every unsettled receipt and the most recent settled ones; older ids are provider-deduped. */
 const SENT_KEEP = 512
 /** A whole text batch may outlive one slow bubble; each bubble has its own bound. */
-const TEXT_DELIVERY_WINDOW_MS = 90_000
+const TEXT_DELIVERY_WINDOW_MS = 120_000
 /** An approved upload may wait out one reconnect cycle before it is declared failed. */
 const MEDIA_RECONNECT_WAIT_MS = 60_000
 /** A media upload may outlive a text batch on a slow link (Telegram allows 50 MB per file). */

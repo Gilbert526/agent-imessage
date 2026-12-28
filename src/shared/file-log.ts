@@ -21,8 +21,9 @@ const FIELD_KEY = /^[A-Za-z][A-Za-z0-9]{0,63}$/
 /**
  * Keep entries machine-readable and secret-free: provider tokens always contain
  * a colon, so any value holding one is refused instead of written out.
+ * Parentheses carry the sanitized transport code, e.g. TelegramError[0](UND_ERR_SOCKET).
  */
-const FIELD_TEXT = /^[A-Za-z0-9._/\[\]-]{1,120}$/
+const FIELD_TEXT = /^[A-Za-z0-9._/\[\]()-]{1,120}$/
 
 /** Drop fields that could carry provider text or credentials into the log. */
 function safeFields(fields: LogFields | undefined): Record<string, LogValue> {

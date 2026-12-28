@@ -279,6 +279,26 @@ it('keeps announcing the upload while a slow voice note is streaming', async () 
   const announces = request.mock.calls.filter(c=>c[1]==='sendChatAction'&&(c[2] as {action:string}).action==='upload_voice')
   expect(announces.length).toBeGreaterThanOrEqual(2)
 })
+it('retries a media upload once after a short beat', async () => {
+  const { adapter, messages, api, events } = setup([inbound(1)])
+  await adapter.start(); await expect.poll(()=>messages.length).toBe(1)
+  let uploads = 0
+  vi.spyOn(api,'voice').mockImplementation(async () => { uploads += 1; if (uploads === 1) throw new TelegramError(0) })
+  const audio = { bytes: opusFixture(), name: 'voice.ogg', mimeType: 'audio/ogg' }
+  await messages[0]!.sendVoice(audio, new AbortController().signal)
+  expect(uploads).toBe(2)
+  const entries = events.filter(([name, fields])=>name==='outbound' && fields?.kind==='voice')
+  expect(entries.at(-1)![1]).toMatchObject({ attempts: 2 })
+}, 10_000)
+it('gives up on a media upload after two failed attempts', async () => {
+  const { adapter, messages, api } = setup([inbound(1)])
+  await adapter.start(); await expect.poll(()=>messages.length).toBe(1)
+  let uploads = 0
+  vi.spyOn(api,'voice').mockImplementation(async () => { uploads += 1; throw new TelegramError(0) })
+  const audio = { bytes: opusFixture(), name: 'voice.ogg', mimeType: 'audio/ogg' }
+  await expect(messages[0]!.sendVoice(audio, new AbortController().signal)).rejects.toThrow('Telegram request failed')
+  expect(uploads).toBe(2)
+}, 10_000)
 it('keeps the typing status alive while one bubble is still sending', async () => {
   const { adapter, messages, request } = setup([inbound(1)])
   await adapter.start(); await expect.poll(()=>messages.length).toBe(1)
@@ -427,6 +447,28 @@ it('retries one failed bubble once and marks it as a retry', async () => {
   expect((sendCalls[1]![2] as {text:string}).text).toBe('one bubble\n\n<i>本条消息重试发出</i>')
   expect((sendCalls[1]![2] as {parse_mode?:string}).parse_mode).toBe('HTML')
 })
+it('gives a bubble two recovery chances, waiting for listening before the last', async () => {
+  const { adapter, messages, request } = setup([inbound(1)])
+  await adapter.start(); await expect.poll(()=>messages.length).toBe(1)
+  const original = request.getMockImplementation()!
+  let sends = 0
+  const times: number[] = []
+  request.mockImplementation(async (token, method, body, signal) => {
+    if (method === 'sendMessage') { sends += 1; times.push(Date.now()); if (sends <= 2) throw new Error('network blip') }
+    return original(token, method, body, signal)
+  })
+  // Put the poller between attempts so the second retry has to wait for it.
+  ;(adapter as unknown as { publish(state: unknown): void }).publish({phase:'retrying', attempt:1, retryAt:0, retryReason:'telegram-poll'})
+  const sending = messages[0]!.send('one bubble')
+  await vi.waitFor(()=>expect(sends).toBe(2), { timeout: 6000 })
+  // First retry waited a fixed beat; the last one is parked until listening.
+  expect(times[1]! - times[0]!).toBeGreaterThanOrEqual(1900)
+  await new Promise(resolve => setTimeout(resolve, 150))
+  expect(sends).toBe(2)
+  ;(adapter as unknown as { publish(state: unknown): void }).publish({phase:'listening'})
+  await sending
+  expect(sends).toBe(3)
+}, 15_000)
 it('reports one summary per batch and no entry per bubble', async () => {
   const { adapter, messages, events } = setup([inbound(1)])
   await adapter.start(); await expect.poll(()=>messages.length).toBe(1)
