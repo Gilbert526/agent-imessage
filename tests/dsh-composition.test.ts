@@ -6,8 +6,8 @@ import { Context } from '@deepseek-ai/cordis'
 import Storage from '@deepseek-ai/dsh-storage'
 import * as storageJson from '@deepseek-ai/dsh-storage-json'
 import * as storageDomain from '@deepseek-ai/dsh-storage-domain'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import * as plugin from '../src/index.js'
+import { createTestSession } from './session-fixture.js'
 import { channelDomain, bindingKey, pluginConfigSchema } from '../src/plugin/index.js'
 import { TelegramApi } from '../src/channels/telegram-api.js'
 
@@ -17,7 +17,7 @@ it('loads through real Cordis with native JSON domain, synthetic Telegram ingres
   const json = await ctx.plugin(storageJson, { root: dir })
   const domain = await ctx.plugin(storageDomain, { backend: 'json' })
   const creates = vi.fn(async () => ({ agent, dispose: async () => { ctx.emit('agent/disposed', { agent } as never) } }))
-  const session = Session.create(SessionId('channels-synthetic'))
+  const session = createTestSession('channels-synthetic')
   const agent = {
 id: session.id, session, ctx, inbox: { clear: vi.fn() }, cancel: vi.fn(), followup: vi.fn((input: any) => {
       ctx.emit('agent/inbox/claimed', { agent, message: input, turn: 1 } as never)

@@ -1,13 +1,13 @@
 import { it, expect, vi } from 'vitest'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { createTestSession } from './session-fixture.js'
 import { ChannelBridge, type BindingState } from '../src/plugin/bridge.js'
 import { registerQQExternalTurns } from '../src/plugin/qqbot-external.js'
 import type { ChannelMessage } from '../src/channels/types.js'
 
 const message=(id:string,send=vi.fn(async()=>{}))=>({id,text:'',send,responding:async f=>f(),sendFile:vi.fn(),sendVoice:vi.fn()}) as ChannelMessage
 function fixture(){
-  const session=Session.create(SessionId('channels-outbox-test'))
+  const session=createTestSession('channels-outbox-test')
   session.append('turn/start',{turn:1})
   session.append('user/message',createUserMessage({content:[{type:'text',text:'desktop task'}],source:{kind:'user'}}),{surfaceOp:'append'})
   session.append('assistant/message',{turn:1,message:{content:[{type:'text',text:'offline desktop answer'}]}},{surfaceOp:'append'})

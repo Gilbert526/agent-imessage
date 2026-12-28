@@ -5,6 +5,7 @@ import type { } from '@deepseek-ai/dsh-agent-default-model'
 import type { } from '@deepseek-ai/dsh-agent-preset-registry'
 import type { } from '@deepseek-ai/dsh-permission-presets'
 import { freezeMessage, MessageId, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import type {} from '@deepseek-ai/dsh-llm/types'
 import { SessionId, interruptedTurnClosers, type SessionEvent } from '@deepseek-ai/dsh-session'
 import type { } from '@deepseek-ai/dsh-session-persistence'
 import { UserQuestionError } from '@deepseek-ai/dsh-user-questions'
@@ -28,8 +29,8 @@ import type {QQPresentationOptions} from './qqbot-presentation.js'
 import { channelMediaTool, type ChannelMediaArgs } from './media-tool.js'
 import type { MediaHandler } from './media-delivery.js'
 
-// DSH 0.2 uses producer-owned message source kinds, without a generic plugin source.
-declare module '@deepseek-ai/dsh-llm' {
+// DSH uses producer-owned message source kinds, without a generic plugin source.
+declare module '@deepseek-ai/dsh-llm/types' {
   interface MessageSourceMap {
     'dsh-channels': { kind: 'dsh-channels' }
   }

@@ -2,10 +2,12 @@ import { expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import Agents from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
-import Sessions from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import Projections from '@deepseek-ai/dsh-session-projection'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import Tools from '@deepseek-ai/dsh-tools'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import { DshNativeHost } from '../src/plugin/native.js'
 import { ChannelBridge } from '../src/plugin/bridge.js'
 import type { ChannelMessage } from '../src/channels/types.js'
@@ -31,13 +33,17 @@ async function runtime(mount:()=>Promise<void> = async()=>{}) {
     ctx.provide('permissionPresets',{resolve:()=>{},set:()=>{}} as never)
     ctx.on('session/flush',async()=>{})
   })
-  const agents=await world.plugin(Agents),sessions=await world.plugin(Sessions)
-  const projections=await world.plugin(Projections),tools=await world.plugin(Tools)
+  const sessions=await world.plugin(SessionStore)
+  const sessionData=await world.plugin(PersistedSessionDataService)
+  const projections=await world.plugin(Projections)
+  const tools=await world.plugin(Tools)
+  const registry=await world.plugin(NativeToolRegistry)
+  const agents=await world.plugin(Agents)
   const loop=await world.plugin(AgentLoop,{})
   return {world,assembling,release,loop,close:async()=>{
     release.resolve()
-    await loop.dispose();await tools.dispose();await projections.dispose()
-    await sessions.dispose();await agents.dispose();await services.dispose()
+    await loop.dispose();await agents.dispose();await registry.dispose();await tools.dispose();await projections.dispose()
+    await sessionData.dispose();await sessions.dispose();await services.dispose()
   }}
 }
 
