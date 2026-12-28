@@ -3,6 +3,7 @@ import type { ChannelBridge, BindingState } from './bridge.js'
 import type { ChannelAdapter } from '../channels/types.js'
 import type { QQPresentationOptions } from './qqbot-presentation.js'
 import { sendApprovedMedia } from './approved-media.js'
+import { isChannelOwnedSource } from './channel-source.js'
 import { bounded } from './delivery.js'
 
 /** One present hook for channel, desktop and scheduled turns of the exact bound session. */
@@ -29,8 +30,8 @@ export function registerQQPresented(ctx: Context, input: {
       if (boundary?.type !== 'turn/start') return decision
       const turn = boundary.data.turn, messages = events.slice(start).filter(e => e.type === 'user/message')
       if (!messages.length) return decision
-      const channelOwned = messages.some(e => e.type === 'user/message' && e.data.source.kind === 'dsh-channels')
-      const desktop = messages.some(e => e.type === 'user/message' && e.data.source.kind === 'user' && (e.data.source as { form?: string }).form !== 'notice')
+      const channelOwned = messages.some(e => e.type === 'user/message' && isChannelOwnedSource(e.data.source))
+      const desktop = messages.some(e => e.type === 'user/message' && !isChannelOwnedSource(e.data.source) && e.data.source.kind === 'user' && (e.data.source as { form?: string }).form !== 'notice')
       if (!channelOwned && desktop && input.policy === 'off') return decision
       const declaration = 'value' in decision ? decision.value : result.value
       if (!declaration || typeof declaration !== 'object' || Array.isArray(declaration) || !Array.isArray(declaration.files)) return decision
