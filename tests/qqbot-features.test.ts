@@ -1,6 +1,6 @@
 import {it,expect,vi} from 'vitest'
-import {Session,SessionId} from '@deepseek-ai/dsh-session'
 import {createUserMessage} from '@deepseek-ai/dsh-llm'
+import {createTestSession} from './session-fixture.js'
 import {registerQQPresented} from '../src/plugin/qqbot-presented.js'
 import {ChannelBridge,type BindingState} from '../src/plugin/bridge.js'
 import {QQCommands} from '../src/plugin/qqbot-commands.js'
@@ -8,7 +8,7 @@ import {QQBotSetupController} from '../src/plugin/qqbot-setup.js'
 import {installQQPresentation} from '../src/plugin/qqbot-presentation.js'
 
 function external(){
-  const session=Session.create(SessionId('qq-owned'),[],{...Session.create(SessionId('qq-owned')).header,cwd:'/workspace'})
+  const session=createTestSession('qq-owned',{cwd:'/workspace'})
   session.append('turn/start',{turn:1});session.append('user/message',createUserMessage({content:[{type:'text',text:'task'}],source:{kind:'user'}}),{surfaceOp:'append'})
   const reader={resolve:vi.fn(async()=>({targetKey:'file',displayPath:'/workspace/report.pdf'})),processPath:()=>'/workspace/report.pdf',contains:()=>true,stat:async()=>({type:'file',size:4}),readBytes:vi.fn(async()=>Buffer.from('test'))}
   const request=vi.fn(async()=> 'allowed-once'),send=vi.fn(async()=>{}),deliver=vi.fn(async()=>({delivery:'sent'})),agent={id:session.id,session},signal=new AbortController()

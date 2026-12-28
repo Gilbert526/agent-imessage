@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { createTestSession } from './session-fixture.js'
 import Projections from '@deepseek-ai/dsh-session-projection'
 import { installNativeTestExecutor, executeTestTool } from './native-sdk.js'
 import Tools, { defineTool } from '@deepseek-ai/dsh-tools'
@@ -16,7 +16,7 @@ const cleanup:Array<()=>Promise<void>>=[]
 afterEach(async()=>{for(const close of cleanup.splice(0).reverse())await close()})
 const qs=[{id:'pick',question:'Synthetic question',options:[{label:'One'},{label:'Two'}]}]
 async function fixture(before?:(ctx:Context)=>void, { input = 'synthetic', channel = 'telegram', submit = true, shared = true } = {}) {
-  const ctx=new Context(),session=Session.create(SessionId('channels-binding-synthetic'))
+  const ctx=new Context(),session=createTestSession('channels-binding-synthetic', undefined, ctx)
   let live:any
   const agent={id:session.id,session,ctx,inbox:{clear:vi.fn(),remove:vi.fn(()=>false)},cancel:vi.fn(),followup:vi.fn((message:any)=>{
     session.append('turn/start',{turn:1});ctx.emit('agent/inbox/claimed',{agent,message,turn:1} as never)
@@ -228,7 +228,7 @@ it('shows a desktop-started approval in Telegram even before any channel input i
 it('leaves ordinary desktop sessions on the native chain with shared approvals enabled', async () => {
   const desktop = vi.fn(async (_request: { signal?: AbortSignal }): Promise<ApprovalOutcome> => 'allowed-once')
   const f = await fixture(ctx => { ctx.on('approval/request', desktop) })
-  const session = Session.create(SessionId('ordinary-desktop'))
+  const session = createTestSession('ordinary-desktop', undefined, f.ctx)
   session.append('turn/start', { turn: 1 })
   const other = { ...f.agent, id: session.id, session }
   const signal = new AbortController().signal
@@ -383,7 +383,7 @@ it.each(['cancel','turn-end','dispose'] as const)('invalidates no-signal questio
   await rejected;expect(()=>f.broker.reply(`/answer ${token} 1`)).toThrow('失效')
 })
 it('ignores another Agent/session and unclaimed turns',async()=>{
-  const f=await fixture(undefined,{shared:false}),other={...f.agent,session:Session.create(SessionId('other'))}
+  const f=await fixture(undefined,{shared:false}),other={...f.agent,session:createTestSession('other', undefined, f.ctx)}
   other.session.append('turn/start',{turn:1})
   expect(await f.ctx.approval.request({agent:other as never,toolName:'write',reason:'Other session'})).toBe('unavailable')
   f.session.append('turn/end',{turn:1,reason:{kind:'completed'}})

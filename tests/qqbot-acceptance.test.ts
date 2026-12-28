@@ -99,8 +99,8 @@ it('records stream delivery before first external frame and quarantines a broken
 })
 it('uses the published DSH 0.2.2 model.select API without changing approval policy',async()=>{
   const {QQCommands}=await import('../src/plugin/qqbot-commands.js')
-  const {Session,SessionId}=await import('@deepseek-ai/dsh-session')
-  const session=Session.create(SessionId('channels-binding-synthetic')),select=vi.fn(),policy=vi.fn()
+  const {createTestSession}=await import('./session-fixture.js')
+  const session=createTestSession('channels-binding-synthetic'),select=vi.fn(),policy=vi.fn()
   const agent={id:session.id,session,model:{current:()=>({provider:'synthetic',model:'first'}),select}}
   const ctx={agents:{get:()=>agent},llm:{listModels:async()=>[{id:'first'},{id:'second'}]},sessions:{flush:async()=>true},permissionPresets:{set:policy}} as any
   const host=new QQCommands(ctx,{binding:'binding',options:{}})
@@ -119,9 +119,9 @@ it('retains official image-understanding behavior through composed fs, attachmen
 })
 it('delivers desktop turns proactively through the durable outbox exactly once',async()=>{
   const {registerQQExternalTurns}=await import('../src/plugin/qqbot-external.js')
-  const {Session,SessionId}=await import('@deepseek-ai/dsh-session')
+  const {createTestSession}=await import('./session-fixture.js')
   const {createUserMessage}=await import('@deepseek-ai/dsh-llm')
-  const session=Session.create(SessionId('channels-external-fixture'))
+  const session=createTestSession('channels-external-fixture')
   session.append('turn/start',{turn:1});session.append('user/message',createUserMessage({content:[{type:'text',text:'desktop input'}],source:{kind:'user'}}),{surfaceOp:'append'});session.append('assistant/message',{turn:1,message:{content:[{type:'text',text:'desktop answer'}]}} as any,{surfaceOp:'append'})
   const end={type:'turn/end',data:{turn:1,reason:{kind:'completed'}}} as any
   let state:BindingState={sessionId:session.id,receipts:[]},handler!:Function

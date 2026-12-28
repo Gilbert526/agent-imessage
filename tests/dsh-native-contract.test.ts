@@ -1,7 +1,8 @@
 import { expect, it, vi } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
-import { Session, SessionId, interruptedTurnClosers } from '@deepseek-ai/dsh-session'
+import { SessionId, interruptedTurnClosers } from '@deepseek-ai/dsh-session'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { createTestSession } from './session-fixture.js'
 import { DshNativeHost, resultFromEvents } from '../src/plugin/native.js'
 
 function deferred<T>() { let resolve!: (value: T) => void; const promise = new Promise<T>(r => { resolve = r }); return { promise, resolve } }
@@ -9,7 +10,7 @@ function runtime(channelKind?: string) {
   const handlers = new Map<string, Set<(...args: any[]) => void>>()
   const emit = (event: string, ...args: any[]) => { for (const fn of handlers.get(event) ?? []) fn(...args) }
   const id = SessionId('channels-binding-synthetic')
-  const liveSession = Session.create(id, [], { ...Session.create(id).header, cwd: '/tmp' })
+  const liveSession = createTestSession(id, { cwd: '/tmp' })
   const agent = { id: liveSession.id, session: liveSession, inbox: { clear: vi.fn(), remove: vi.fn(() => true) }, cancel: vi.fn(), followup: vi.fn(), ctx: undefined as unknown as Context }
   const dispose = vi.fn(async () => { emit('agent/disposed', { agent }) })
   const flush = vi.fn(async () => true)
@@ -24,7 +25,7 @@ on: (event: string, fn: (...args: any[]) => void) => { if (!handlers.has(event))
   return { ctx, agent, emit, flush, dispose, handlers, host: new DshNativeHost(ctx, '/tmp', 'workspace-write', 'binding', undefined, undefined, channelKind) }
 }
 it('uses real DSH Session records for rejected claim and native interrupted-turn repair', () => {
-  const session = Session.create(SessionId('synthetic')), input = createUserMessage({ content: [{ type: 'text', text: 'synthetic' }], source: { kind: 'user' } })
+  const session = createTestSession('synthetic'), input = createUserMessage({ content: [{ type: 'text', text: 'synthetic' }], source: { kind: 'user' } })
   session.append('agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [input] })
   session.append('turn/start', { turn: 1 })
   session.append('agent/inbox/spliced', { target: 'next-turn', start: 0, removedCount: 1, inserted: [] })
@@ -216,7 +217,7 @@ it('does not attach to a desktop Agent outside the binding workspace or top-leve
   vi.mocked(f.ctx.agents.get).mockReturnValue(f.agent as never)
   const otherWorkspace = new DshNativeHost(f.ctx, '/different', 'workspace-write', 'binding')
   await expect(otherWorkspace.open(f.agent.id)).rejects.toThrow('Session binding mismatch')
-  const child = { ...f.agent, session: Session.create(f.agent.session.id, [], { ...f.agent.session.header, origin: 'subagent', delegationDepth: 1 }) }
+  const child = { ...f.agent, session: createTestSession(f.agent.session.id, { cwd: f.agent.session.header.cwd, origin: 'subagent', delegationDepth: 1 }) }
   vi.mocked(f.ctx.agents.get).mockReturnValue(child as never)
   await expect(f.host.open(f.agent.id)).rejects.toThrow('Session binding mismatch')
   expect(f.ctx.agents.resume).not.toHaveBeenCalled()
@@ -280,7 +281,7 @@ it.each(['disposed','flush-failed','close'] as const)('keeps same-turn steering 
  expect((await a.result).suppressed).not.toBe(true);expect((await b.result).suppressed).toBe(true);await session.close()
 })
 it('reconstructs the unique same-turn reply owner from durable next-turn/next-step claims',()=>{
- const s=Session.create(SessionId('synthetic'));const a=createUserMessage({content:[{type:'text',text:'a'}],source:{kind:'user'}}),b=createUserMessage({content:[{type:'text',text:'b'}],source:{kind:'user'}})
+ const s=createTestSession('synthetic');const a=createUserMessage({content:[{type:'text',text:'a'}],source:{kind:'user'}}),b=createUserMessage({content:[{type:'text',text:'b'}],source:{kind:'user'}})
  s.append('agent/inbox/spliced',{target:'next-turn',start:0,inserted:[a]});s.append('turn/start',{turn:1});s.append('agent/inbox/spliced',{target:'next-turn',start:0,removedCount:1,inserted:[]});s.append('agent/inbox/spliced',{target:'next-step',start:0,inserted:[b]});s.append('agent/inbox/spliced',{target:'next-step',start:0,removedCount:1,inserted:[]});s.append('turn/end',{turn:1,reason:{kind:'completed'} as never})
  expect(resultFromEvents(s.snapshotEvents(),a.id)?.suppressed).not.toBe(true);expect(resultFromEvents(s.snapshotEvents(),b.id)).toEqual({text:'',reason:'completed',suppressed:true})
 })
