@@ -3,16 +3,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import Agents, { installModelSelection } from '@deepseek-ai/dsh-agent'
+import { installModelSelection } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
-import Sessions from '@deepseek-ai/dsh-session'
-import Projections from '@deepseek-ai/dsh-session-projection'
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import Llm, { LlmAdapter, createUserMessage, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
+import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { LlmAdapter, createUserMessage, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import * as Jsonl from '@deepseek-ai/dsh-session-persistence-jsonl'
-import Tools from '@deepseek-ai/dsh-tools'
 import { DshNativeHost } from '../src/plugin/native.js'
-import { installNativeTestExecutor } from './native-sdk.js'
 
 type Selection = {provider:string;model:string;reasoningEffort?:string}
 class OfflineAdapter extends LlmAdapter {
@@ -30,9 +26,8 @@ class OfflineAdapter extends LlmAdapter {
 }
 async function mount(root:string) {
   const ctx=new Context(),adapter=new OfflineAdapter()
-  await ctx.plugin(Llm);await ctx.plugin(Sessions);await ctx.plugin(Projections)
-  await ctx.plugin(SystemPrompt);await ctx.plugin(Tools);await installNativeTestExecutor(ctx)
-  await ctx.plugin(Agents);await ctx.plugin(Jsonl,{root,compression:'none'})
+  await mountAgentLoopTestDependencies(ctx)
+  await ctx.plugin(Jsonl,{root,compression:'none'})
   await ctx.plugin(ctx=>{
     ctx.provide('agentPresets',{defaultId:'test',mount:async()=>{},serviceFor:()=>undefined} as never)
     ctx.provide('agentDefaultModel',{currentSelection:()=>({provider:'alpha',model:'initial',reasoningEffort:'high'})} as never)

@@ -3,7 +3,8 @@ import { Context } from '@deepseek-ai/cordis'
 import Storage from '@deepseek-ai/dsh-storage'
 import * as storageJson from '@deepseek-ai/dsh-storage-json'
 import * as storageDomain from '@deepseek-ai/dsh-storage-domain'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
+import { createTestSession } from './session-fixture.js'
 import { mkdtemp, realpath, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -58,7 +59,7 @@ async function fixture(kind:'telegram'|'qqbot'='telegram') {
     storageDomain: { open: async () => domain, get: () => domain }, credentials: { resolve: async () => ({ value: 'synthetic', source: 'test' }) },
     permissionPresets: { resolve: vi.fn(), set: vi.fn() }, agentPresets: { defaultId: 'synthetic', mount: vi.fn() }, agentDefaultModel: { currentSelection: () => ({ provider: 'synthetic', model: 'no-model-call' }) },
     sessions: { flush: async () => true },
-    agents: { get: () => undefined, create: vi.fn(async (options: any) => { sessions.set(options.sessionId, Session.create(options.sessionId)); return handle(options.sessionId) }), resume: vi.fn(async (options: any) => handle(options.resumeSessionId)) },
+    agents: { get: () => undefined, create: vi.fn(async (options: any) => { sessions.set(options.sessionId, createTestSession(options.sessionId)); return handle(options.sessionId) }), resume: vi.fn(async (options: any) => handle(options.resumeSessionId)) },
     sessionPersistence: { stat: vi.fn(async (id: string) => sessions.has(id) ? { header: { cwd } } : undefined), open: async (id: string) => ({ read: async () => ({ events: sessions.get(id)!.snapshotEvents() }), close: async () => {} }) },
   } as unknown as Context
   // Create through the actual pre-upgrade native host, rather than inventing a new ID.
@@ -120,8 +121,8 @@ it('only grants exact legacy journal IDs; foreign binding, sibling ID and wrong 
   const foreign = { ...f.binding, channel: { ...f.binding.channel, ownerUserId: '999' } } as typeof f.binding
   const foreignId = `channels-${legacyBindingKey(foreign)}-foreign`
   const siblingId = `channels-${f.oldKey}-not-in-the-old-journal`
-  f.sessions.set(foreignId, Session.create(SessionId(foreignId)))
-  f.sessions.set(siblingId, Session.create(SessionId(siblingId)))
+  f.sessions.set(foreignId, createTestSession(foreignId))
+  f.sessions.set(siblingId, createTestSession(siblingId))
   // Even a wrong ID accidentally present in the old row cannot become an identity grant.
   const row = f.rows.get(f.oldKey)!
   row.receipts.push({ id: 'foreign', inputId: 'foreign-input', sessionId: foreignId, delivery: 'sent' })

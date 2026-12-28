@@ -10,10 +10,10 @@ const matches = (version: string, range: string) => satisfies(version, range, { 
 
 it('admits updates on the compatible DSH line without admitting the next prerelease line', () => {
   const range = manifest.engines.dsh
-  for (const version of ['0.2.3-alpha.2', '0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.3', '0.3.0', '0.3.1']) {
+  for (const version of ['0.2.3-alpha.2', '0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.3', '0.3.0', '0.3.1', '0.4.0-rc.1', '0.4.0', '0.4.1']) {
     expect(matches(version, range), version).toBe(true)
   }
-  for (const version of ['0.2.3-alpha.3', '0.3.0-alpha.1', '0.4.0-alpha.1', '0.4.0']) {
+  for (const version of ['0.2.3-alpha.3', '0.3.0-alpha.1', '0.4.0-alpha.1', '0.5.0-alpha.1', '0.5.0']) {
     expect(matches(version, range), version).toBe(false)
   }
   for (const [name, peerRange] of Object.entries(manifest.peerDependencies)) {

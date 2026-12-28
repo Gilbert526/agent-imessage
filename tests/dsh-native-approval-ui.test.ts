@@ -3,8 +3,8 @@ import { createRequire } from 'node:module'
 import vm from 'node:vm'
 import { afterEach, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import Projections from '@deepseek-ai/dsh-session-projection'
+import { createTestSession } from './session-fixture.js'
 import ApprovalService, { setApprovalPolicy, type ApprovalOutcome } from '@deepseek-ai/dsh-user-approval'
 import { ChannelInteractions } from '../src/plugin/interactions.js'
 import { registerSharedApprovals } from '../src/plugin/shared-approvals.js'
@@ -24,7 +24,7 @@ afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await c
 
 async function fixture() {
   const client = new Context(), ctx = new Context(), cards = new Map<string, NativeCard>()
-  const session = Session.create(SessionId('channels-binding-native-ui'))
+  const session = createTestSession('channels-binding-native-ui', undefined, ctx)
   session.append('turn/start', { turn: 1 })
   const agent = { id: session.id, session, ctx }
   let listener!: (this: Context, request: unknown, next: () => Promise<ApprovalOutcome>) => Promise<ApprovalOutcome>
