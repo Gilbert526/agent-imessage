@@ -48,6 +48,10 @@ const zh: Record<string, string> = {
   'qq.disabledHint': '运行中的渠道或只读配置下不可操作；请先停止渠道，并等待宿主配置就绪。',
 
   'action.addAgent': '＋ 新增 Agent',
+  'action.openPreferences': '定位偏好配置文件',
+  'notice.preferencesOpened': '已在文件管理器中定位偏好配置文件：',
+  'error.preferencesUnavailable': '当前宿主没有提供定位偏好配置文件的接口',
+  'error.preferencesFailed': '打开偏好配置文件失败',
   'action.createAgent': '创建 Agent',
   'action.removeAgent': '移除 Agent',
   'action.removeChannel': '移除渠道',
@@ -239,6 +243,10 @@ const en: Record<string, string> = {
   'qq.disabledHint': 'Unavailable while the channel runs or the configuration is read-only. Stop the channel first and wait for the Host configuration to be ready.',
 
   'action.addAgent': '+ Add Agent',
+  'action.openPreferences': 'Show preferences file',
+  'notice.preferencesOpened': 'Revealed the preferences file:',
+  'error.preferencesUnavailable': 'This Host does not expose the preferences-file helper',
+  'error.preferencesFailed': 'Could not open the preferences file',
   'action.createAgent': 'Create Agent',
   'action.removeAgent': 'Remove Agent',
   'action.removeChannel': 'Remove channel',

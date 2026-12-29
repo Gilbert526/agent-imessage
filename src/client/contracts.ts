@@ -32,7 +32,7 @@ export interface PermissionOption {value:string;name:string;description?:string}
 export interface PermissionCatalog {options:PermissionOption[];defaultOptions:PermissionOption[];defaultPreset:string}
 /** Read-only Host catalog used by the official permission pickers. */
 export interface PermissionApi {catalog():Promise<Result<PermissionCatalog>>}
-export interface ChannelsApi {status():Promise<Result<StatusFrame>>;statusStream(signal?:AbortSignal):AsyncIterable<StatusFrame>}
+export interface ChannelsApi {status():Promise<Result<StatusFrame>>;statusStream(signal?:AbortSignal):AsyncIterable<StatusFrame>;openPreferences?():Promise<Result<{path:string}>>}
 export interface ClientLocale {
   bind(ns:string):(key:string)=>string
   register(ns:string,locale:'en'|'zh',dict:Record<string,string>):()=>void

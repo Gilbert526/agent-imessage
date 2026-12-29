@@ -2,6 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import type { Binding } from './index.js'
 import { withDeadline } from '../shared/log.js'
+import { revealPreferencesFile } from './preferences-file.js'
 
 declare module '@deepseek-ai/cordis' { interface Context { channelsController: ChannelsController } }
 
@@ -129,6 +130,15 @@ export class ChannelsController extends TypertRemoteService {
   status(): { bindings: BindingStatus[]; configError?: string } { return this.manager.status() }
   @Remote('bindings')
   bindings(): Binding[] { return this.manager.bindings() }
+  /**
+   * Reveal the chat-preferences file in the OS file manager. Creates an empty
+   * template when the file is missing; the path is fixed by the plugin, so the
+   * client cannot point this anywhere else.
+   */
+  @Remote('openPreferences')
+  async openPreferences(): Promise<{ path: string }> {
+    return { path: await revealPreferencesFile() }
+  }
   /** Local extension point for same-process consumers; not part of the remote wire. */
   subscribe(listener: () => void): () => void { return this.manager.subscribe(listener) }
   /** Push lifecycle transitions instead of making the panel poll. */
