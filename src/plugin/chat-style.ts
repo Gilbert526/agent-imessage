@@ -64,7 +64,7 @@ export function factsText(facts: ChannelFacts): string {
     `【消息渠道-基本事实】这个会话接入了消息渠道：${facts.label}`,
     '由外部渠道发来的消息，会被包裹在声明来源的信封内。',
     `你的回复会被原样发送到这个实时聊天里，换行会拆成多条独立气泡（最多 ${MAX_BUBBLES} 条，单条 ${MAX_BUBBLE_CHARS} 字）。`,
-    '实时聊天里通常不适合表格和长代码块；回复尽量短。',
+    '实时聊天里通常不适合表格和长代码块。',
     '用户通常看不到 DSH 的 GUI；需要审批的操作会通过聊天软件进行。',
     `你可以发语音、图片、文件（channel_send_media）；语音文件放 ${facts.voiceDir} 可以免审批，以聊天里的语音消息发送。`,
   ].join('\n')
