@@ -8,6 +8,7 @@ import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import { createTestSession } from './session-fixture.js'
 import { registerQQPresented } from '../src/plugin/qqbot-presented.js'
 import { DshNativeHost } from '../src/plugin/native.js'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
 
 const cleanup: Array<() => Promise<void>> = []
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close() })
@@ -35,7 +36,8 @@ async function fixture({ presetFs = true, agentFs = false, channelKind = 'imessa
   })
   const services = await provide(ctx), agentServices = await provide(agentCtx), tools = await agentCtx.plugin(Tools)
   const registry = await agentCtx.plugin(NativeToolRegistry)
-  const native = await new DshNativeHost(ctx, cwd, 'workspace-write', 'binding', undefined, undefined, channelKind).open()
+  const host = new DshNativeHost(ctx, cwd, 'workspace-write', 'binding', undefined, undefined, channelKind)
+  const native = await host.open()
   const send = vi.fn(async (): Promise<{ delivery: 'sent'; name: string; bytes: number; mode: 'image' | 'voice' }> => ({ delivery: 'sent', name: 'test.png', bytes: 4, mode: 'image' }))
   const notice=vi.fn(async()=>{})
   if(channelKind==='qqbot'){
@@ -47,7 +49,7 @@ async function fixture({ presetFs = true, agentFs = false, channelKind = 'imessa
   const exec = { agent, callId: 'call', signal: new AbortController().signal } as any
   const call = (overrides = {}, args = { path: 'test.png', kind: 'image' }) => definition.execute(args, { ...exec, ...overrides })
   cleanup.push(async () => { await native.close(); await operation.result; await registry.dispose(); await tools.dispose(); await agentServices.dispose(); await services.dispose() })
-  return { ctx, agentCtx, agent, session, native, call, send, read, reader, agentRead, agentReader, request, flush, notice, setDecision: (next: string) => { decision = next } }
+  return { ctx, agentCtx, agent, session, native, host, call, send, read, reader, agentRead, agentReader, request, flush, notice, setDecision: (next: string) => { decision = next } }
 }
 it('registers the capability through real Tools, approves before composed reads, flushes before sending, unregisters on close', async () => {
   const f = await fixture()
@@ -105,6 +107,34 @@ it('rechecks current ownership after approval before reading or uploading', asyn
   const f = await fixture()
   f.request.mockImplementationOnce(async () => { f.native.cancel(); return 'allowed-once' })
   await expect(f.call()).rejects.toThrow('cancelled'); expect(f.read).not.toHaveBeenCalled(); expect(f.send).not.toHaveBeenCalled()
+})
+
+it.each(['schedule', 'speak-up', 'goal'])('lets a proactive (%s) turn send media through the binding delivery hook', async kind => {
+  const f = await fixture()
+  const deliver = vi.fn(async () => ({ delivery: 'sent' as const, name: 'test.png', bytes: 4, mode: 'image' as const }))
+  f.host.setProactiveMediaDelivery(deliver)
+  f.session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  f.session.append('turn/start', { turn: 2 })
+  f.session.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'Scheduled wake-up' }], source: { kind } as any }), { surfaceOp: 'append' })
+  expect(await f.call()).toMatchObject({ delivery: 'sent' })
+  expect(deliver).toHaveBeenCalledOnce()
+  expect(deliver.mock.calls[0]![0]).toMatchObject({ sessionId: f.agent.id, turn: 2, kind: 'image' })
+  expect(f.send).not.toHaveBeenCalled()
+})
+
+it('still refuses media ownership for a desktop prompt or GUI continue', async () => {
+  const f = await fixture()
+  const deliver = vi.fn(async () => ({ delivery: 'sent' as const, name: 'test.png', bytes: 4, mode: 'image' as const }))
+  f.host.setProactiveMediaDelivery(deliver)
+  f.session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  for (const [turn, kind] of [[2, 'user'], [3, 'retry']] as const) {
+    f.session.append('turn/start', { turn })
+    f.session.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'not proactive' }], source: { kind } as any }), { surfaceOp: 'append' })
+    await expect(f.call()).rejects.toThrow('channel-owned')
+    f.session.append('turn/end', { turn, reason: { kind: 'completed' } })
+  }
+  expect(deliver).not.toHaveBeenCalled()
+  expect(f.send).not.toHaveBeenCalled()
 })
 
 it('automatically offers native present files through the existing approval, filesystem and media path', async () => {
@@ -188,4 +218,3 @@ it('a delivery notice claimed before the input does not steal the turn', async (
   await operation.admitted
   await expect(f.call()).resolves.toMatchObject({ delivery: 'sent' })
 })
-

@@ -19,6 +19,7 @@ import { registerSharedApprovals } from './shared-approvals.js'
 import { channelStatusTool } from './tool.js'
 import { pluginConfigSchema, type Binding } from './config.js'
 import {registerQQExternalTurns} from './qqbot-external.js'
+import {registerProactiveTurns} from './proactive-turns.js'
 import {QQBotSetupController} from './qqbot-setup.js'
 import {registerQQPresented} from './qqbot-presented.js'
 import {QQCommands} from './qqbot-commands.js'
@@ -132,7 +133,8 @@ export async function apply(ctx: Context, config: Config | { bindings: Volatile<
     // transport plugin. Preserve the caller's service isolation labels while
     // using the root fiber as the factory transaction/lifecycle owner.
     const lifetime = ctx[Context.root].extend({ [Context.isolate]: ctx[Context.isolate] })
-    const bridge = new ChannelBridge(new DshNativeHost(ctx, binding.cwd, binding.permissionPreset, scopeKey, binding.model, table.get(key)?.legacyIdentity, binding.channel.kind, lifetime, binding.channel.kind==='qqbot'&&binding.channel.visionProvider&&binding.channel.visionModel?{provider:binding.channel.visionProvider,model:binding.channel.visionModel}:undefined,binding.channel.kind==='qqbot'?binding.channel:{}), {
+    const native = new DshNativeHost(ctx, binding.cwd, binding.permissionPreset, scopeKey, binding.model, table.get(key)?.legacyIdentity, binding.channel.kind, lifetime, binding.channel.kind==='qqbot'&&binding.channel.visionProvider&&binding.channel.visionModel?{provider:binding.channel.visionProvider,model:binding.channel.visionModel}:undefined,binding.channel.kind==='qqbot'?binding.channel:{})
+    const bridge = new ChannelBridge(native, {
       read: () => table.get(key)!, write: value => table.put(key, value),
     }, binding.channel.kind==='qqbot'?new QQCommands(ctx,{binding:scopeKey,legacyIdentity:table.get(key)?.legacyIdentity,model:binding.model,options:binding.channel,lifetime}):undefined, channelLog)
     bridge.setConnected(false)
@@ -224,6 +226,20 @@ export async function apply(ctx: Context, config: Config | { bindings: Volatile<
         ensureActive()
         adapter = new WeixinAdapter({ accountId: c.accountId, token: secret.value, ...binding.weixin! }, store, receive, onState)
       }
+      // A turn started by DSH's scheduler or dsh-speak-up has no inbound receipt.
+      // Non-QQ bindings relay those proactive replies (never desktop prompts) to
+      // the same chat; QQ keeps its existing externalTurns policy/registration.
+      if (c.kind !== 'qqbot' && adapter.scheduledMessage) {
+        const releaseProactive = registerProactiveTurns(ctx, { state: () => table.get(key)!, bridge, adapter, signal, channelKind: c.kind })
+        unregisterExternal = () => releaseProactive()
+      }
+      // channel_send_media in a proactive turn uses the same adapter, scoped to
+      // the live proactive turn instead of an inbound pending input.
+      if (adapter.scheduledMessage) native.setProactiveMediaDelivery(async request => {
+        const id = `${c.kind}-proactive-media:${request.sessionId}:${request.callId}`
+        const message = await adapter!.scheduledMessage!(id, '')
+        return bridge.deliverExternalMedia(message, request, id)
+      })
       const destination = adapter.approvalMessage?.bind(adapter)
       if (destination) {
         unregisterApprovals = registerSharedApprovals(ctx, request => {

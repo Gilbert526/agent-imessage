@@ -15,7 +15,7 @@ import type {} from '@deepseek-ai/dsh-subprocess'
 import type {} from '@deepseek-ai/dsh-sandbox'
 import type {} from '@deepseek-ai/dsh-sandbox-policy'
 import { sendApprovedMedia } from './approved-media.js'
-import { channelUserSource } from './channel-source.js'
+import { channelUserSource, isChannelOwnedSource, isDesktopInitiatedSource } from './channel-source.js'
 import { announceChannelNotice, channelLabel, registerChannelPrompt } from './chat-style.js'
 import { COUNTERPART } from '../shared/wording.js'
 import { VOICE_INBOX_DIRNAME } from './voice-inbox.js'
@@ -28,7 +28,7 @@ import {installQQAgent} from './qqbot-agent.js'
 import type {ToolDispatchExecution} from '@deepseek-ai/dsh-tools'
 import type {QQPresentationOptions} from './qqbot-presentation.js'
 import { channelMediaTool, type ChannelMediaArgs } from './media-tool.js'
-import type { MediaHandler } from './media-delivery.js'
+import type { MediaDeliveryResult, MediaHandler, MediaInteraction } from './media-delivery.js'
 
 // DSH uses producer-owned message source kinds, without a generic plugin source.
 declare module '@deepseek-ai/dsh-llm/types' {
@@ -106,6 +106,13 @@ function reasonText(reason: unknown): string {
 
 export class DshNativeHost implements NativeHost {
   private preferences:NativePreferences={}
+  /**
+   * Set by the binding once its adapter exists. Proactive turns (schedule,
+   * speak-up) have no pending channel input, so their channel_send_media calls
+   * deliver through this hook instead of an inbound turn's receipt.
+   */
+  private proactiveMediaDelivery: ((request: MediaInteraction) => Promise<MediaDeliveryResult>) | undefined
+  setProactiveMediaDelivery(deliver: ((request: MediaInteraction) => Promise<MediaDeliveryResult>) | undefined) { this.proactiveMediaDelivery = deliver }
   configure(preferences:NativePreferences){this.preferences=preferences}
   constructor(private readonly ctx: Context, private readonly cwd: string, private readonly permissionPreset: string, private readonly binding: string, private readonly model?: {provider:string;model:string;reasoningEffort?:string | undefined}, private readonly legacyIdentity?: LegacySessionIdentity, private readonly channelKind?: string, private readonly lifetime: Context = ctx, private readonly qqVision?:{provider:string;model:string}|undefined,private readonly qqOptions:QQPresentationOptions&{streaming?:boolean}={}) { }
   async inspect(sessionId: string, inputId: string): Promise<NativeResult | undefined> {
@@ -310,14 +317,41 @@ export class DshNativeHost implements NativeHost {
       signal:signal ? AbortSignal.any([signal,owned.input.controller.signal]) : owned.input.controller.signal,
       current:() => {const live=owner(agent);return live?.input===owned.input && live.turn===owned.turn},
     })
+    // An open turn that was NOT started from the desktop (schedule, speak-up,
+    // goal rounds, …) is channel-owned even though no inbound ChannelMessage is
+    // waiting for it. Blacklist desktop typed prompts and GUI "continue".
+    const proactiveTurn = (): number | undefined => {
+      if (this.ctx.agents.get(agent.id) !== agent) return undefined
+      const events = agent.session.snapshotEvents()
+      let start = -1
+      for (let index = events.length - 1; index >= 0; index -= 1) {
+        const event = events[index]!
+        if (event.type === 'turn/end') return undefined
+        if (event.type === 'turn/start') { start = index; break }
+      }
+      const boundary = start >= 0 ? events[start] : undefined
+      if (boundary?.type !== 'turn/start') return undefined
+      const inputs = events.slice(start).filter((event): event is Extract<SessionEvent, { type: 'user/message' }> => event.type === 'user/message')
+      return inputs.some(event => isChannelOwnedSource(event.data.source) || isDesktopInitiatedSource(event.data.source)) ? undefined : boundary.data.turn
+    }
     // Only the exact channel-owned Agent can invoke this scoped outbound capability.
     // The recipient is fixed, and all file access goes through the channel Agent’s DSH filesystem.
     const mediaTool = scoped.get?.('tools')
     const sendChannelMedia = async (args:ChannelMediaArgs, exec:Pick<ToolDispatchExecution,'agent'|'callId'|'signal'>) => {
       const owned = owner(exec.agent)
-      if (!owned?.input.media) throw new Error('Media sending requires an active channel-owned turn.')
+      if (owned?.input.media) {
+        return sendApprovedMedia(this.ctx, { agent, cwd:this.cwd, args, callId:exec.callId,
+          scope:scopeFor(owned, exec.signal), deliver:owned.input.media, flush:()=>this.flush(agent), channelKind:this.channelKind })
+      }
+      const proactive = owned ? undefined : proactiveTurn()
+      const deliverProactive = this.proactiveMediaDelivery
+      if (proactive === undefined || !deliverProactive) throw new Error('Media sending requires an active channel-owned turn.')
+      const scope: InteractionScope = {
+        sessionId: agent.id, inputId: `proactive:${exec.callId}`, turn: proactive, signal: exec.signal,
+        current: () => !exec.signal.aborted && proactiveTurn() === proactive,
+      }
       return sendApprovedMedia(this.ctx, { agent, cwd:this.cwd, args, callId:exec.callId,
-        scope:scopeFor(owned, exec.signal), deliver:owned.input.media, flush:()=>this.flush(agent), channelKind:this.channelKind })
+        scope, deliver: deliverProactive, flush:()=>this.flush(agent), channelKind:this.channelKind })
     }
     let noticeTail=Promise.resolve()
     const mediaDisposers=mediaTool?[mediaTool.register(channelMediaTool(sendChannelMedia))]:[]
