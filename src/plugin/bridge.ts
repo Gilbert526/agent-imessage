@@ -332,8 +332,7 @@ export class ChannelBridge {
       await this.serial(()=>this.replace({...ready,delivery}))
     }else if (!this.closed) await this.deliver(ready, message)
   }
-  async deliverExternalMedia(message:ChannelMessage,request:MediaInteraction):Promise<MediaDeliveryResult>{
-    const id=`qq-present:${request.sessionId}:${request.callId}`
+  async deliverExternalMedia(message:ChannelMessage,request:MediaInteraction,id=`qq-present:${request.sessionId}:${request.callId}`):Promise<MediaDeliveryResult>{
     await this.serial(async()=>{
       if(this.closed||this.store.read().sessionId!==request.sessionId||!request.current())throw new Error('External media owner mismatch')
       if(!this.store.read().receipts.some(r=>r.id===id))await this.replace({id,inputId:request.inputId,sessionId:request.sessionId,delivery:'sent'})

@@ -21,3 +21,16 @@ export function isChannelOwnedSource(source: unknown): boolean {
   const { kind, via } = source as { kind?: unknown; via?: unknown }
   return kind === 'dsh-channels' || (kind === 'user' && via === CHANNEL_USER_VIA)
 }
+
+/**
+ * A turn started by a person in the DSH desktop/CLI: a typed prompt (`user`) or
+ * the GUI's "continue generation" action (`retry`). Non-QQ channels mirror every
+ * turn EXCEPT these (and channel-owned inputs, checked separately), so a future
+ * proactive source does not need to be added to a whitelist. Notices are context.
+ */
+export function isDesktopInitiatedSource(source: unknown): boolean {
+  if (!source || typeof source !== 'object') return false
+  const { kind, form } = source as { kind?: unknown; form?: unknown }
+  if (form === 'notice') return false
+  return kind === 'user' || kind === 'retry'
+}
